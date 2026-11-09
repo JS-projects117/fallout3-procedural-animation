@@ -15,7 +15,7 @@ Foot placement during standing is the first IK demonstration. Walking adds stanc
 
 The adapter owns engine pointers, actor lifetime, bone lookup, coordinate conversion, collision queries, and engine-specific state detection. The core accepts plain data and never calls Fallout, Unity, or Minecraft APIs.
 
-## Portable contracts to define before implementation
+## Portable contracts (implemented in include/fpa/core.hpp)
 
 - Two-bone solver: root, target, bend hint, positive segment lengths; returns joint and reachable endpoint plus a status describing invalid or clamped input.
 - Explicit coordinate convention and units at the adapter boundary; do not assume the source projects share axes or scale.
@@ -51,7 +51,7 @@ The Unity source documents direct bone edits being overwritten by later pose pro
 - Equivalent motion sampled at different frame rates yields comparable contact transitions.
 - A planted target remains fixed as the actor moves; teleport, actor reset, lost support, and airborne transitions release it safely.
 
-These are planned checks, not completed tests.
+The portable test suite now covers the initial solver and contact-state cases. See README for executed validation; engine and visual checks remain pending.
 
 ## Windows integration acceptance
 

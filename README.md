@@ -2,7 +2,7 @@
 
 An experimental Fallout 3 mod exploring terrain-aware limb placement and procedural motion layered over existing animations.
 
-Status: design only. No working Fallout plugin, engine hooks, or in-game validation yet.
+Status: portable C++ prototype with numerical tests. No working Fallout plugin, engine hooks, or in-game validation yet.
 
 ## Direction
 
@@ -14,7 +14,7 @@ Status: design only. No working Fallout plugin, engine hooks, or in-game validat
 
 ## Work now
 
-Design and source review require no development environment installation. Next portable work can include a two-bone solver, contact-state logic, and deterministic numerical test cases. These can be written before Windows integration, but must not be described as validated until executed.
+The first portable solver, contact-state logic, and deterministic numerical tests are implemented. They were tested with the existing system compiler without installing tools or setting up an environment. Windows integration remains the next engine-specific milestone.
 
 See [the design](docs/design.md) for proposed interfaces, source candidates, and acceptance criteria.
 
@@ -25,3 +25,32 @@ Identify the exact Fallout executable and compatible FOSE version, configure a 3
 The official [FOSE site](https://fose.silverlock.org/) documents executable compatibility. FOSE loads native code; it does not by itself supply a complete procedural animation API.
 
 No game files, SDK files, or third-party source are included. No redistribution license has been selected yet.
+
+## Portable prototype
+
+Implemented: analytic two-bone IK, static world-space foot anchors, timed blending and release, and a plain-data leg adapter contract. This is a mathematical prototype, not an installable Fallout mod.
+
+- [Core API](include/fpa/core.hpp)
+- [Core behavior and limitations](docs/core-contract.md)
+- [Research and Windows handoff](docs/research.md)
+- [Numerical tests](tests/core_tests.cpp)
+
+Build later on Windows with Visual Studio's C++ tools and CMake available:
+
+```powershell
+cmake -S . -B build -A Win32
+cmake --build build --config Debug
+ctest --test-dir build -C Debug --output-on-failure
+```
+
+These commands assume a Visual Studio CMake generator. The portable core also supports other C++17 compilers and host architectures; the future Fallout plugin must target the game's 32-bit process.
+
+On a machine with an existing C++17 compiler, no package installation is needed:
+
+```sh
+mkdir -p build
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Iinclude src/core.cpp tests/core_tests.cpp -o build/fpa_core_tests
+./build/fpa_core_tests
+```
+
+Validation on 2026-11-08: built with the existing GCC 15.2 compiler and passed 195 numerical checks. CMake configuration, MSVC compilation, and Fallout integration have not yet been exercised.
