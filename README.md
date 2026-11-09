@@ -34,6 +34,7 @@ Implemented: analytic two-bone IK, static world-space foot anchors, timed blendi
 - [Core behavior and limitations](docs/core-contract.md)
 - [Research and Windows handoff](docs/research.md)
 - [Numerical tests](tests/core_tests.cpp)
+- [Later mod idea: persistent AI hunter with generated speech](docs/later-mod-ideas.md)
 
 Build later on Windows with Visual Studio's C++ tools and CMake available:
 
