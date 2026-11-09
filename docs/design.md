@@ -6,6 +6,37 @@ One humanoid character keeps its feet against uneven static terrain while the ex
 
 Foot placement during standing is the first IK demonstration. Walking adds stance detection and world-space foot locking; it is a separate milestone. Climbing, active ragdolls, combat reactions, and all-creature support are later possibilities.
 
+## Accepted direction: animation-aware whole-body corrections
+
+Preserve the current animation's intent, including replacement animations from other mods. Each update starts from the freshly evaluated base pose. Apply bounded corrections rather than imposing a separate gait or accumulating offsets from previous frames.
+
+The longer-term scope includes hips, torso, head, and arms as well as feet. Introduce these modules independently after foot placement is validated. Preserve authored stride, posture, gestures, and weapon actions. Whole-body coordination matters: changing a chest or pelvis also affects descendant bones, even when direct arm corrections are disabled.
+
+Combine pose movement with action state and animation metadata where the engine exposes reliable signals. Pose alone cannot reliably distinguish a step from a kick. Uncertainty reduces correction weight; unknown actions and unsupported skeletons default to no correction.
+
+| Situation | Planned policy |
+| --- | --- |
+| Recognized standing/walking | Ground contact and limited hip adjustment first; restrained body follow-through later |
+| Aiming, reloading, attacking | Initially preserve the upper-body chain and suppress parent adjustments that disturb weapon alignment; leg corrections require separately verified support |
+| Sitting, terminals, scripted scenes | Fade corrections out when the transition is known; bypass immediately when pose validity is uncertain |
+| Jumping, falling, ragdoll | Release contact state and bypass inappropriate grounded corrections |
+| Unknown animation or skeleton | Pass through the base pose until classified or enabled by a tested profile |
+
+Compatibility levels: conservative corrections during recognized locomotion by default; stronger adaptive behavior only with reliable contact/action signals; explicit profiles for unusual animations and skeletons. Provide per-module controls and animation/skeleton exclusions. Native hook conflicts require separate investigation and cannot be solved by pose blending alone.
+
+These are accepted design requirements, not features already implemented. The current core receives stance/eligibility from its caller; it does not recognize animations or protect weapon poses automatically.
+
+## Next work before Windows (no environment installation)
+
+1. Implement a portable action/confidence policy producing weights for feet, pelvis, torso, head, and arms. Cover parent-chain restrictions and unknown-state fallback with synthetic tests.
+2. Prototype stance inference from supplied pose samples, with acquisition/release thresholds and hysteresis. Gate it with action eligibility; test walk, run, limp, kick, pause, and abrupt clip transitions using synthetic traces.
+3. Add bounded pelvis compensation for two feet, with explicit handling for conflicting/unreachable targets. Preserve limb lengths and blend back to the base pose.
+4. Add quaternion correction/blending utilities, rotation limits, and a documented adapter contract for preserving bone twist. Actual Fallout bind-axis conversion remains a Windows task.
+5. Create an offline pose visualization comparing base and corrected poses on synthetic ground. It should expose contact state and correction weights and must be labelled a synthetic demonstration, not Fallout validation.
+6. Define a versioned compatibility profile format and validation rules once the policy inputs are stable. Reserve engine identifiers until they can be observed rather than inventing IDs or addresses.
+
+Recommended immediate next implementation: the action/confidence policy, because every later body module needs the same decision about when to act or yield. Portable tests can use the existing system compiler; no SDK or game setup is required. Numerical and synthetic visual results do not prove in-game compatibility.
+
 ## Separation of responsibilities
 
 1. Fallout adapter reads the base pose, actor state, timing, and terrain contacts.
