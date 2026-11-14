@@ -26,6 +26,7 @@ bool configured=true, faulted=false;
 bool firstPersonEnabled=true;
 bool excludedGroups[256]{};
 double acceleration=10.,braking=18.;
+bool sprintEnabled=false;double sprintSpeed=5.8;unsigned sprintKey=VK_LSHIFT;
 bool classicEnabled=false;double classicAcceleration=10.,classicFriction=6.,classicStopSpeed=1.3;
 Vec3 velocity{}, previousPosition{};
 bool initialized{};
@@ -164,6 +165,9 @@ bool filter(void* actor,const Point& input,Point& output) {
     // preserve analog vectors, for which flags alone are not a complete intent.
     if((flags&0x40)&&!(flags&15))target={};
     if(length(target)>15)return bypass("non-locomotion displacement");
+    DWORD foregroundProcess=0;GetWindowThreadProcessId(GetForegroundWindow(),&foregroundProcess);
+    const bool held=sprintEnabled&&foregroundProcess==GetCurrentProcessId()&&(GetAsyncKeyState(int(sprintKey))&0x8000);
+    target=sprintTarget(target,{s,0,-c},held,(flags&0x400)!=0,sprintSpeed);
     state.desiredVelocity=target;
     if(!initialized){velocity=classicEnabled?Vec3{}:target;initialized=true;}
     const bool slowing=length(target)<length(velocity)||dot(target,velocity)<0;
@@ -262,6 +266,10 @@ bool install() noexcept {
     configured=GetPrivateProfileIntW(L"Movement",L"Enabled",1,motionIni)!=0;classicEnabled=true;
     auto rate=[&](const wchar_t* key,const wchar_t* fallback,double low,double high){wchar_t value[40]{};GetPrivateProfileStringW(L"Movement",key,fallback,value,40,motionIni);const double result=wcstod(value,nullptr);return std::isfinite(result)?std::clamp(result,low,high):low;};
     classicAcceleration=rate(L"Acceleration",L"10",1.,40.);classicFriction=rate(L"Friction",L"6",1.,20.);classicStopSpeed=rate(L"StopSpeed",L"1.3",.1,5.);
+    sprintEnabled=GetPrivateProfileIntW(L"Sprint",L"Enabled",0,motionIni)!=0;
+    sprintKey=GetPrivateProfileIntW(L"Sprint",L"KeyVK",VK_LSHIFT,motionIni);if(sprintKey<1||sprintKey>254)sprintEnabled=false;
+    wchar_t sprintValue[40]{};GetPrivateProfileStringW(L"Sprint",L"SpeedMetersPerSecond",L"5.8",sprintValue,40,motionIni);const double parsedSprint=wcstod(sprintValue,nullptr);sprintSpeed=std::isfinite(parsedSprint)?std::clamp(parsedSprint,3.,9.):5.8;
+    if(sprintEnabled)report("Temporary sprint enabled: hold configured key while moving forward; no AP cost in trial");
     jumpEnabled=GetPrivateProfileIntW(L"Jump",L"Enabled",1,motionIni)!=0;
     auto jumpRate=[&](const wchar_t* key,const wchar_t* fallback,double low,double high){wchar_t value[40]{};GetPrivateProfileStringW(L"Jump",key,fallback,value,40,motionIni);wchar_t* end=nullptr;const double result=wcstod(value,&end);return end!=value&&!*end&&std::isfinite(result)?std::clamp(result,low,high):wcstod(fallback,nullptr);};
     jumpHeightMetres=jumpRate(L"HeightMeters",L"0.55",.2,1.2);jumpGravity=jumpRate(L"Gravity",L"9.81",5.,20.);

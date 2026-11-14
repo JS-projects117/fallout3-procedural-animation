@@ -31,6 +31,12 @@ int main() {
         }
         check(length(velocity-Vec3{0,0,5})<1e-9,"reversal settles to requested direction");
     }
+    const Vec3 forward{0,0,-1};
+    check(length(movement::sprintTarget({},forward,true,false,5.8))==0,"sprint cannot create movement at rest");
+    for(Vec3 desired:{Vec3{0,0,-2},Vec3{2,0,-2}})check(std::abs(length(movement::sprintTarget(desired,forward,true,false,5.8))-5.8)<1e-9,"sprint diagonal cap");
+    for(Vec3 desired:{Vec3{0,0,2},Vec3{2,0,0}})check(length(movement::sprintTarget(desired,forward,true,false,5.8)-desired)<1e-9,"no backward or lateral sprint");
+    check(length(movement::sprintTarget({0,0,-2},forward,true,true,5.8))==2,"sneak keeps native speed");
+    check(length(movement::sprintTarget({0,0,-2},forward,false,false,5.8))==2,"release restores desired speed");
     Vec3 moving{1,0,-2};
     check(length(movement::limitVelocityChange(moving,{},0,30,45)-moving)<1e-12,"pause leaves velocity unchanged");
     check(length(movement::limitVelocityChange(moving,{},.2,30,45))==0,"hitch resets state");
