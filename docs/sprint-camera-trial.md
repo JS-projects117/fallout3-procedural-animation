@@ -19,3 +19,11 @@ Validation: movement/sprint direction, no idle injection, diagonal speed cap, re
 Enhanced Camera now uses head-relative position (bEnableHeadBob=1) with X/Y/Z offsets all zero instead of the original 14 forward/6 up. bUseThirdPersonArms=1; bTPArmsEnableIronSights=0 and bTPArmsPipboyAnim=0 prevent switching back to the first-person arms for those actions. The experimental third-person-arms path needs live verification for weapon aiming and Pip-Boy readability.
 
 Our synthetic vertical bob is zero to avoid adding a second bob to body-driven head motion; lateral sway and roll remain configured. Exact final camera/neck alignment and interaction between both plugins remain visual playtest items.
+
+## Camera ownership / clipping correction
+
+Zero head-node offsets were an incorrect trial: the head bone pivot is not an eye position. Restored Enhanced Camera's original Y=14/Z=6 offsets with head-relative motion still on. Our Camera1st before/after callbacks now explicitly abstain when Enhanced Camera head-bob mode owns the view. This avoids reconstructing the native first-person parent/local transform over an external head-relative camera. Body animation and full-body arms remain active; sway now comes from the animated body through Enhanced Camera, not an additional camera transform writer.
+
+Source research: original Fallout 3 source archive 1.4a is listed at https://www.nexusmods.com/fallout3/mods/20183?tab=files (14KB). Download remains unavailable to the tools; source code was NOT obtained or copied. The author's permissions at https://www.nexusmods.com/fallout3/mods/20183?file_id=1000005539&nmm=1 allow credited modifications and asset use, prohibit commercial asset use and unmodified reuploads, and require permission for donation points. These permissions do not constitute a permissive license for unrelated ports. Current compatibility correction is original code in our adapter; the third-party DLL remains a separate local dependency.
+
+Build and existing camera/decline regressions pass. Final render alignment and clipping remain live playtest items; offline camera math does not prove Enhanced Camera hook ordering in game.
