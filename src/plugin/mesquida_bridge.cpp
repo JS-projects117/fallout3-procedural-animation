@@ -294,13 +294,22 @@ void applyBodyHits(const int* indices,double yaw,double time,bool nativeOverlay=
   }
  }
 }
-void commitPose(){
+bool preserveVisibleBodyLocals(){
+#ifdef FPA_WEAPON_GAME_TRIAL
+ return player_view::bodyEnabled();
+#else
+ return false;
+#endif
+}
+void commitPose(bool preservePlayerLocals=preserveVisibleBodyLocals()){
  for(unsigned i=0;i<count;i++){
   auto& saved=nodes[i];auto& object=*saved.node;
-  // NPC scene passes can rebuild world matrices after this skeleton callback.
+  // NPC and Enhanced Camera scene passes can rebuild world matrices after
+  // this skeleton callback. Keep the visible player's attachments and body
+  // in the same pose even when a later pass consumes parent-local transforms.
   // Publish the same pose in parent-local space so those passes preserve it.
   // Restore the native locals before the next controller evaluation.
-  if(!actorIsPlayer&&object.parent&&valid(object.parent->world)&&valid(object.world)){
+  if((!actorIsPlayer||preservePlayerLocals)&&object.parent&&valid(object.parent->world)&&valid(object.world)){
    const auto& parent=object.parent->world;const auto inv=inverse(runtime::rotation(parent.rotation));
    object.local=object.world;
    setPosition(object.local,rotate(inv,position(object.world)-position(parent))*(1./parent.scale));

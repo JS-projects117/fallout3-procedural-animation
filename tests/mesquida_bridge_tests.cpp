@@ -176,13 +176,14 @@ int main(int argc,char** argv){
    for(unsigned i=0;i<n;i++){const auto p=position(objects[i].world);const auto q=runtime::rotation(objects[i].world.rotation);printf("%.9f %.9f %.9f %.9f %.9f %.9f %.9f ",p.x,p.y,p.z,q.x,q.y,q.z,q.w);}puts("");
   }return 0;
  }
- if(argc>1&&!strcmp(argv[1],"--npc-pose-persistence")){
+ if(argc>1&&(!strcmp(argv[1],"--npc-pose-persistence")||!strcmp(argv[1],"--player-body-persistence"))){
+  const bool playerBody=!strcmp(argv[1],"--player-body-persistence");
   Object root{},child{};void* vtable[4]{};vtable[3]=reinterpret_cast<void*>(&leaf);
   for(auto* object:{&root,&child}){object->vtable=vtable;object->world.scale=object->local.scale=1;for(int j=0;j<3;j++)object->world.rotation.m[j][j]=object->local.rotation.m[j][j]=1;}
   child.parent=&root;setPosition(root.world,{3,2,1});setPosition(child.local,{.4,.2,0});setPosition(child.world,{3.4,2.2,1});
   count=1;nodes[0]={&child,child.world,child.world,-1,child.local,child.local,false};
-  const auto originalLocal=child.local;actorIsPlayer=false;
-  transform(0,Quat{std::cos(.3),0,std::sin(.3),0},{.1,.2,-.3});commitPose();
+  const auto originalLocal=child.local;actorIsPlayer=playerBody;
+  transform(0,Quat{std::cos(.3),0,std::sin(.3),0},{.1,.2,-.3});commitPose(playerBody);
   const auto expected=child.world;
   // Simulate a later native world pass using the local transforms we publish.
   setPosition(child.world,position(root.world)+rotate(runtime::rotation(root.world.rotation),position(child.local)*root.world.scale));
@@ -190,7 +191,7 @@ int main(int argc,char** argv){
   assert(length(position(expected)-position(child.world))<1e-6);
   assert(std::abs(runtime::rotation(expected.rotation).w-runtime::rotation(child.world.rotation).w)<1e-6);
   unsigned visited=0;restoreTree(&child,0,visited);assert(!memcmp(&child.local,&originalLocal,sizeof(Transform)));
-  puts("NPC local publication survives later world evaluation and restores native controllers");return 0;
+  puts("Body local publication survives later world evaluation and restores native controllers");return 0;
  }
  if(argc>1&&!strcmp(argv[1],"--actor-context")){
   // Two actors interleaved through the same hook must resume their own complete
