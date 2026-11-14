@@ -13,3 +13,9 @@ A per-actor landing gate now ignores jump-loop/landing animation layers during s
 Disable individually in Data/FOSE/Plugins/FalloutMesquidaMotion.ini using Sprint Enabled=0 or View Enabled=0, then restart. To fully restore the installed checkpoint, exit the game and run scripts/restore-sprint-camera-trial.ps1. It restores the original DLL/config and status record, and disables the separately added Enhanced Camera files. Source remains on the experiment branch.
 
 Validation: movement/sprint direction, no idle injection, diagonal speed cap, release, and crouch exclusion checks; build passed. Live sprint speed and camera feel remain user playtest items.
+
+## Head-relative full-body camera revision
+
+Enhanced Camera now uses head-relative position (bEnableHeadBob=1) with X/Y/Z offsets all zero instead of the original 14 forward/6 up. bUseThirdPersonArms=1; bTPArmsEnableIronSights=0 and bTPArmsPipboyAnim=0 prevent switching back to the first-person arms for those actions. The experimental third-person-arms path needs live verification for weapon aiming and Pip-Boy readability.
+
+Our synthetic vertical bob is zero to avoid adding a second bob to body-driven head motion; lateral sway and roll remain configured. Exact final camera/neck alignment and interaction between both plugins remain visual playtest items.
