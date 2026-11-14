@@ -14,6 +14,17 @@ Object* __fastcall leaf(Object*,void*){return nullptr;}
 unsigned calls=0;
 void __fastcall original(Object*,void*,UpdateData*,unsigned){calls++;}
 int main(int argc,char** argv){
+ if(argc>1&&!strcmp(argv[1],"--landing-gate")){
+  for(int hz:{30,60,120}){
+   LandingGate gate;gate.update(0,1,0,true);
+   for(int i=1;i<hz*4;i++)assert(gate.update(double(i)/hz,1-double(i)/hz*.2,i%8<3?2:0,true));
+   gate={};gate.update(0,1,0,true);assert(!gate.update(.01,1.02,1,true));assert(!gate.update(.1,1.1,2,true));assert(!gate.update(.2,1,0,true));assert(!gate.update(.3,1,0,true));
+   gate.update(.4,1,0,true);gate.update(.5,1,0,true);gate.update(.6,1,0,true);assert(gate.update(.7,1,0,true));
+   gate={};gate.update(0,1,0,true);gate.update(.1,.9,2,false);assert(!gate.update(.2,.6,2,false));assert(gate.flight);assert(!gate.update(.3,.5,0,true));
+  }
+  assert(!landingOrFallClip(168));assert(landingOrFallClip(170));assert(!landingOrFallClip(173));
+  puts("Supported downhill gaps retain gait; real jumps/falls retain landing at 30/60/120Hz");return 0;
+ }
  if(argc>1&&!strcmp(argv[1],"--hit-response")){
   for(const char* reason:{"native: special animation","native: full-body weapon action","native: scripted action"})assert(hit_response::nativeAction(reason));
   for(const char* reason:{"native: menu or VATS","native: no process or dead","native: knocked","native: sitting or sleeping","native: first person or forced camera"})assert(!hit_response::nativeAction(reason));

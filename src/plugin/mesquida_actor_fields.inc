@@ -119,3 +119,5 @@ FPA_ACTOR_FIELD(npcImpactPending)
 FPA_ACTOR_FIELD(npcImpactNativeOverlay)
 
 FPA_ACTOR_FIELD(npcLatePasses)
+
+FPA_ACTOR_FIELD(landingGate)

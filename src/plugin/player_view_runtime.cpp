@@ -15,6 +15,7 @@ static_assert(sizeof(Object)==0x9C);
 template<class T>T read(void* p,unsigned offset){return *reinterpret_cast<T*>(static_cast<char*>(p)+offset);}
 template<class T>T call(void* p,unsigned offset){return reinterpret_cast<T(__thiscall*)(void*)>((*static_cast<void***>(p))[offset/4])(p);}
 Object* previousCamera{};Transform baseWorld{};
+bool visibleBody=true;
 bool configured=true,enabled=true,faulted=false,initialized=false;
 double lastTime=-1,bobMetres=.012,rollRadians=.0218166,sideMetres=.005;
 Vec3 previousPosition{};classic_motion::View view{};
@@ -56,9 +57,11 @@ double setting(const wchar_t* ini,const wchar_t* name,const wchar_t* fallback,do
 bool configure() noexcept {
  wchar_t ini[MAX_PATH]{};if(!GetModuleFileNameW(nullptr,ini,MAX_PATH))return false;auto slash=wcsrchr(ini,L'\\');if(!slash)return false;
  wcscpy_s(slash+1,MAX_PATH-size_t(slash+1-ini),L"Data\\FOSE\\Plugins\\FalloutMesquidaMotion.ini");
+ visibleBody=GetPrivateProfileIntW(L"View",L"VisibleBody",1,ini)!=0;
  configured=GetPrivateProfileIntW(L"View",L"Enabled",1,ini)!=0;
  bobMetres=setting(ini,L"BobCentimeters",L"1.2",3)*.01;rollRadians=setting(ini,L"RollDegrees",L"1.25",3)*.0174532925199433;sideMetres=setting(ini,L"SwayCentimeters",L"0.5",2)*.01;return true;
 }
+bool bodyEnabled() noexcept {return visibleBody&&enabled&&!faulted&&GetModuleHandleW(L"FOSE_EnhancedCamera.dll")!=nullptr;}
 bool target(void* node) noexcept {__try {auto p=player();if(!p)return false;auto root=read<Object*>(p,0x5F0);return root&&owned(static_cast<Object*>(node),root);}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
 void before(void* node) noexcept {__try {
  unsigned visited=0;auto c=camera(static_cast<Object*>(node),0,visited);

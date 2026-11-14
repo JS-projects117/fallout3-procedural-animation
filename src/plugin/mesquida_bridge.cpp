@@ -19,6 +19,7 @@
 #include "foot_sole_samples.hpp"
 #include "weapon_overlay.hpp"
 #include "hit_response.hpp"
+#include "landing_gate.hpp"
 #include "weapon_profiles.hpp"
 #include "weapon_loader.hpp"
 #include "weapon_launcher.hpp"
@@ -333,6 +334,7 @@ unsigned lastBlockedGroup=~0u,lastBlockedSlot=~0u;void* lastBlockedForm=nullptr;
 void* reportedForm=nullptr;int reportedOverlay=-1;
 const char* eligibilityReason="startup";
 bool nativeRifleAirborne=false,actorGrounded=true;
+LandingGate landingGate{};
 const char* previousMode="startup";
 bool rejectAction(const char* reason){eligibilityReason=reason;return false;}
 void reportMode(const char* reason){if(strcmp(previousMode,reason)){log(reason);previousMode=reason;}}
@@ -390,7 +392,11 @@ WeaponFrame inspectWeapon(void* actor,void* proc,void* anim){
 }
 bool eligible(binding::Owner owner,float& time,bool& armed){
  auto actor=owner.actor,proc=owner.process;if(!proc||owner.lifeState)return rejectAction("native: no process or dead");
- if(owner.isPlayer&&(!read<unsigned char>(actor,0x5A8)||read<unsigned char>(actor,0x5AB)))return rejectAction("native: first person or forced camera");
+ bool visibleFirstBody=false;
+#ifdef FPA_WEAPON_GAME_TRIAL
+ visibleFirstBody=player_view::bodyEnabled();
+#endif
+ if(owner.isPlayer&&((!read<unsigned char>(actor,0x5A8)&&!visibleFirstBody)||read<unsigned char>(actor,0x5AB)))return rejectAction("native: first person or forced camera");
  if(reinterpret_cast<bool(__cdecl*)()>(0x619160)()||*reinterpret_cast<int*>(0x108D0A0))return rejectAction("native: menu or VATS");
  if(swimming(actor))return rejectAction("native: swimming");
  if(call<unsigned>(actor,0x214))return rejectAction("native: sitting or sleeping");
@@ -398,7 +404,10 @@ bool eligible(binding::Owner owner,float& time,bool& armed){
  auto cc=call<void*>(proc,0x288);if(!cc)return rejectAction("native: missing ground controller");
  const unsigned controller=read<unsigned>(cc,0x270);
  actorGrounded=controller==0;
- const bool unsupportedAir=controller>2||(controller!=0&&GetTickCount64()-lastGroundedTick>90&&!nearbyStepSupport(owner));
+ const bool nearSupport=controller==0||nearbyStepSupport(owner);
+ const bool supportedTransition=landingGate.update(GetTickCount64()*.001,read<float>(actor,0x34)/70.,controller,nearSupport);
+ actorGrounded=controller==0||supportedTransition;
+ const bool unsupportedAir=controller>2||controller==1||landingGate.flight||(controller!=0&&!supportedTransition);
  if(controller==0)lastGroundedTick=GetTickCount64();
  if(owner.isPlayer){auto mover=read<void*>(actor,0x184);if(!mover||read<unsigned>(mover,0)!=0xE1EE04||(read<unsigned>(mover,0x94)&0x400))return rejectAction("native: crouch or unsupported mover");}
  auto anim=call<void*>(proc,109*4);if(!anim)return rejectAction("native: missing animation data");
@@ -418,6 +427,7 @@ bool eligible(binding::Owner owner,float& time,bool& armed){
   auto clip=read<void*>(anim,0xE0+4*slot);if(!clip||!read<unsigned>(clip,0x44))continue;
   const auto group=read<unsigned short>(anim,0x4C+slot*2)&255;
   if(weapon_motion::residualNpcIdle(!owner.isPlayer,directional,slot,group))continue;
+  if(supportedTransition&&landingOrFallClip(group))continue;
   const bool nativeMeleeAction=weapon_motion::melee(weaponFrame.type)&&(weapon_motion::supportedAction(group)||(group>=139&&group<=141));
   if(const auto reason=nativeMeleeAction?nullptr:weapon_motion::rejectedLayer(slot,group,weaponFrame.type,configuredGrip,weaponBank.ready)){
    // Include the exact blocker so an unrelated passive layer cannot silently
