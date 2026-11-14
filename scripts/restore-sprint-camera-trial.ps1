@@ -7,7 +7,7 @@ $baselineRoot=[IO.Path]::GetFullPath((Join-Path $repo 'out\baselines'))+'\'
 $resolved=[IO.Path]::GetFullPath($backup)
 if(!$resolved.StartsWith($baselineRoot,[StringComparison]::OrdinalIgnoreCase)){throw 'Backup is outside the baseline directory.'}
 $plugins=Join-Path $GameDirectory 'Data\FOSE\Plugins'
-foreach($file in @('FalloutMesquida.dll','FalloutMesquidaMotion.ini')){
+foreach($file in @('FalloutMesquida.dll','FalloutMesquidaMotion.ini','ZZ_FalloutPoseCapture.dll')){
  Copy-Item -LiteralPath (Join-Path $resolved ('Plugins\'+$file)) -Destination (Join-Path $plugins $file)
 }
 Copy-Item -LiteralPath (Join-Path $resolved 'current-playtest.json') -Destination (Join-Path $repo 'out\weapon-research\current-playtest.json')
@@ -19,4 +19,8 @@ foreach($file in @('FOSE_EnhancedCamera.dll','FOSE_EnhancedCamera.ini')){
  if(Test-Path -LiteralPath $original){Copy-Item -LiteralPath $original -Destination $installed}
  elseif(Test-Path -LiteralPath $installed){Move-Item -LiteralPath $installed -Destination ($installed+'.disabled-trial-'+(Get-Date -Format yyyyMMdd-HHmmss))}
 }
+$userIni=Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Fallout3\Fallout.ini'
+$originalIni=Get-Content -LiteralPath (Join-Path $resolved 'Fallout.ini') -Raw
+$near=[regex]::Match($originalIni,'(?m)^fNearDistance=[^\r\n]*')
+if($near.Success){$text=[IO.File]::ReadAllText($userIni);$text=[regex]::Replace($text,'(?m)^fNearDistance=[^\r\n]*',$near.Value);[IO.File]::WriteAllText($userIni,$text,[Text.Encoding]::Default)}
 Write-Output 'Restored the pre-sprint DLL and camera/movement configuration. Saves and other plugins unchanged.'

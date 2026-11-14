@@ -59,9 +59,34 @@ bool validTransform(const Transform& t) {
     return probe::validRotation(t.rotation)&&std::isfinite(t.scale)&&t.scale>0
         &&std::isfinite(t.p[0])&&std::isfinite(t.p[1])&&std::isfinite(t.p[2]);
 }
+// Read-only visibility samples include zero-scale and culled nodes that the
+// pose exporter intentionally excludes. Sample stage is after skeleton update,
+// not proof of the final renderer's cull decisions.
+FILE* visibilityOutput=nullptr;ULONGLONG visibilityTick=0;
+void visibilityTree(Object* node,int parent,unsigned depth,unsigned& visited,bool& comma){
+ if(!node||depth>48||visited>=1024)return;
+ const unsigned id=visited++;if(comma)fputc(',',visibilityOutput);comma=true;
+ const auto flags=*reinterpret_cast<unsigned*>(reinterpret_cast<unsigned char*>(node)+0x30);
+ fprintf(visibilityOutput,"{\"id\":%u,\"parent\":%d,\"name\":",id,parent);quoted(visibilityOutput,node->name);
+ fprintf(visibilityOutput,",\"flags\":%u,\"localScale\":%.7g,\"worldScale\":%.7g,\"position\":[%.7g,%.7g,%.7g]}",flags,node->local.scale,node->world.scale,node->world.p[0],node->world.p[1],node->world.p[2]);
+ if(!reinterpret_cast<Object*(__thiscall*)(Object*)>(node->vtable[3])(node))return;
+ auto bytes=reinterpret_cast<unsigned char*>(node);auto children=*reinterpret_cast<Object***>(bytes+0xA0);const auto size=*reinterpret_cast<unsigned short*>(bytes+0xA6);
+ if(size>1024||(!children&&size))return;
+ for(unsigned i=0;i<size;i++)if(children[i]&&children[i]->parent==node)visibilityTree(children[i],int(id),depth+1,visited,comma);
+}
+void visibilitySample(const binding::Owner& owner){
+ const auto now=GetTickCount64();if(now-visibilityTick<250)return;visibilityTick=now;
+ auto p=static_cast<unsigned char*>(owner.actor);
+ if(!visibilityOutput){wchar_t path[MAX_PATH]{};swprintf_s(path,L"%s\\visibility-%lu.jsonl",directory,GetCurrentProcessId());_wfopen_s(&visibilityOutput,path,L"w");if(!visibilityOutput)return;}
+ fprintf(visibilityOutput,"{\"tick\":%llu,\"stage\":\"skeleton_update\",\"thirdPerson\":%u,\"body\":[",now,unsigned(p[0x5A8]));
+ unsigned visited=0;bool comma=false;visibilityTree(static_cast<Object*>(owner.loadedRoot),-1,0,visited,comma);
+ fputs("],\"firstPersonTree\":[",visibilityOutput);visited=0;comma=false;visibilityTree(*reinterpret_cast<Object**>(p+0x5F0),-1,0,visited,comma);
+ fputs("]}\n",visibilityOutput);fflush(visibilityOutput);
+}
 void capture(Object* node) {
     if(failed||frames>=9000||!node->name||strcmp(node->name,"Bip01 NonAccum"))return;
     binding::Owner owner{};if(!binding::findOwner(node,owner)||!owner.isPlayer||!owner.process)return;
+    visibilitySample(owner);
     auto actor=static_cast<unsigned char*>(owner.actor);
     using GetAnim=void*(__thiscall*)(void*);
     auto anim=static_cast<unsigned char*>(reinterpret_cast<GetAnim>((*reinterpret_cast<void***>(owner.process))[109])(owner.process));

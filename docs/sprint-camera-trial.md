@@ -27,3 +27,9 @@ Zero head-node offsets were an incorrect trial: the head bone pivot is not an ey
 Source research: original Fallout 3 source archive 1.4a is listed at https://www.nexusmods.com/fallout3/mods/20183?tab=files (14KB). Download remains unavailable to the tools; source code was NOT obtained or copied. The author's permissions at https://www.nexusmods.com/fallout3/mods/20183?file_id=1000005539&nmm=1 allow credited modifications and asset use, prohibit commercial asset use and unmodified reuploads, and require permission for donation points. These permissions do not constitute a permissive license for unrelated ports. Current compatibility correction is original code in our adapter; the third-party DLL remains a separate local dependency.
 
 Build and existing camera/decline regressions pass. Final render alignment and clipping remain live playtest items; offline camera math does not prove Enhanced Camera hook ordering in game.
+
+## Missing-parts diagnostic pass
+
+The earlier pose capture omits visibility flags and excludes zero-scale transforms, so absence of zero-scale bones in that file does not rule out hiding. The observer now writes visibility-PID.jsonl at 4 Hz with the full third-person scene and first-person tree: names, flags, local/world scales and world position. It explicitly records zero-scale/culled nodes; tests verify it does not modify them. Sampling is after skeleton updates, not the final rendering pass.
+
+For the next playtest, user Fallout.ini fNearDistance was reduced from 5 to 1 game unit (about 7.1 cm to 1.4 cm). This targets near-plane clipping only; it does not repair deliberately hidden parts and may reduce distant depth precision. Head hiding remains unchanged. Which parts disappear is still awaiting user clarification. Rollback restores the old near plane and pose observer as well as camera/movement files.

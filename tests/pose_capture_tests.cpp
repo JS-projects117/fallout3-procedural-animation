@@ -6,6 +6,7 @@
 #include <string>
 namespace fpa::binding {bool findOwner(void*,Owner&) noexcept{return false;}}
 namespace {unsigned calls=0;void __fastcall fakePass(Object* o,void*,UpdateData*,unsigned){++calls;o->world.p[0]+=1;}}
+Object* __fastcall visibilityLeaf(Object*,void*){return nullptr;}
 int main(){
     Transform t{};for(int i=0;i<3;i++)t.rotation.m[i][i]=1;t.scale=1;t.p[0]=70;t.p[1]=140;t.p[2]=210;
     assert(validTransform(t));auto before=t;
@@ -19,6 +20,11 @@ int main(){
     dispatch(0,&node,&update,0);assert(calls==1&&node.world.p[0]==71);
     assert(!memcmp(&node.local,&t,sizeof(t)));assert(node.world.scale==t.scale);
     update.parallel=true;dispatch(0,&node,&update,0);assert(calls==2&&node.world.p[0]==72);
+    void* visibilityTable[4]{};visibilityTable[3]=reinterpret_cast<void*>(&visibilityLeaf);node.vtable=visibilityTable;
+    node.world.scale=0;node.local.scale=0;*reinterpret_cast<unsigned*>(reinterpret_cast<unsigned char*>(&node)+0x30)=1;
+    const Object visibilityBefore=node;visibilityOutput=tmpfile();assert(visibilityOutput);unsigned seen=0;bool comma=false;
+    visibilityTree(&node,-1,0,seen,comma);fflush(visibilityOutput);rewind(visibilityOutput);memset(data,0,sizeof(data));fread(data,1,sizeof(data)-1,visibilityOutput);fclose(visibilityOutput);visibilityOutput=nullptr;
+    assert(seen==1&&strstr(data,"\"flags\":1")&&strstr(data,"\"worldScale\":0"));assert(!memcmp(&node,&visibilityBefore,sizeof(node)));
     t.p[0]=NAN;assert(!validTransform(t));
     PluginInfo info{};assert(!FOSEPlugin_Query(nullptr,&info));
     puts("pose capture coordinate conversion, escaping and read-only hook chaining passed");
