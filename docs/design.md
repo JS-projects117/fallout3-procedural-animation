@@ -24,9 +24,13 @@ Combine pose movement with action state and animation metadata where the engine 
 
 Compatibility levels: conservative corrections during recognized locomotion by default; stronger adaptive behavior only with reliable contact/action signals; explicit profiles for unusual animations and skeletons. Provide per-module controls and animation/skeleton exclusions. Native hook conflicts require separate investigation and cannot be solved by pose blending alone.
 
-These are accepted design requirements, not features already implemented. The current core receives stance/eligibility from its caller; it does not recognize animations or protect weapon poses automatically.
+The portable policy, stance, pelvis and rotation utilities are implemented in
+body.hpp/body.cpp. The 0.3 native adapter classifies a conservative stock animation
+subset and protects weapon/unsupported actions. See whole-body-test.md for the
+implemented scope and remaining in-game acceptance; this design is not a claim
+that all compatibility cases are validated.
 
-## Next work before Windows (no environment installation)
+## Implementation plan (portable items completed; native acceptance ongoing)
 
 1. Implement a portable action/confidence policy producing weights for feet, pelvis, torso, head, and arms. Cover parent-chain restrictions and unknown-state fallback with synthetic tests.
 2. Prototype stance inference from supplied pose samples, with acquisition/release thresholds and hysteresis. Gate it with action eligibility; test walk, run, limp, kick, pause, and abrupt clip transitions using synthetic traces.
@@ -35,7 +39,8 @@ These are accepted design requirements, not features already implemented. The cu
 5. Create an offline pose visualization comparing base and corrected poses on synthetic ground. It should expose contact state and correction weights and must be labelled a synthetic demonstration, not Fallout validation.
 6. Define a versioned compatibility profile format and validation rules once the policy inputs are stable. Reserve engine identifiers until they can be observed rather than inventing IDs or addresses.
 
-Recommended immediate next implementation: the action/confidence policy, because every later body module needs the same decision about when to act or yield. Portable tests can use the existing system compiler; no SDK or game setup is required. Numerical and synthetic visual results do not prove in-game compatibility.
+These six portable/configuration items now have implementations and synthetic
+checks. Numerical and synthetic visual results do not prove in-game compatibility.
 
 ## Separation of responsibilities
 

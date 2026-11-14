@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "basic": {
+    "armSwing": 1.3,
+    "looseness": 2,
+    "naturalness": 3,
+    "intensity": 1.35,
+    "armForward": -15,
+    "lean": 1,
+    "armSpread": -5,
+    "stride": 0.7,
+    "stepHeight": 0.3,
+    "knees": 0,
+    "hipSway": 0.2
+  },
+  "overrides": {}
+}

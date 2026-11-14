@@ -1,0 +1,14 @@
+{
+  "savedBaseline": "out/baselines/pre-lafan-movement/manifest.json",
+  "targetPopulation": "All human actors, including the player and human NPCs",
+  "currentImplementation": "Player only; shared global native pose/contact state must not be reused across NPCs",
+  "requirements": [
+    "Separate controller, phase, transition, foot-contact, terrain, skeleton and network-response state per actor",
+    "Share immutable motion databases and model weights between actors",
+    "Identify actor and skeleton generation in requests; discard stale responses after unload or replacement",
+    "Budget updates by distance and visibility; measure frame time with multiple nearby humans",
+    "Preserve per-actor weapon, aiming, combat, ragdoll and scripted-animation behavior",
+    "Validate an intact reference controller before retargeting; avoid extracting arbitrary short cycles as a substitute",
+    "Keep previous movement baseline independently restorable"
+  ]
+}

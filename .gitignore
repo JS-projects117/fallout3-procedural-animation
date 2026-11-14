@@ -3,3 +3,16 @@ out/
 .vs/
 *.user
 *.log
+
+# Generated dependencies, caches and local-only captured/game assets
+.trt-cache/
+**/node_modules/
+**/__pycache__/
+**/dist/
+**/deps/
+*.pyc
+tools/gait-lab/public/*.json
+tools/gait-lab/reference/*.json
+tools/gait-lab/reference/*.bvh
+
+tools/gait-lab/public/mesh-view.js

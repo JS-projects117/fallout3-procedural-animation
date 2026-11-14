@@ -1,0 +1,13 @@
+import fs from 'node:fs';import * as T from 'three';
+const raw=fs.readFileSync('out/distributable-trials/quaternius/Universal Animation Library[Standard]/Unreal-Godot/UAL1_Standard_RM.glb'),len=raw.readUInt32LE(12),gltf=JSON.parse(raw.subarray(20,20+len)),bin=raw.subarray(28+len);
+const root=new T.Group(),nodes=gltf.nodes.map(n=>{const b=new T.Object3D();b.name=n.name||'';if(n.translation)b.position.fromArray(n.translation);if(n.rotation)b.quaternion.fromArray(n.rotation);if(n.scale)b.scale.fromArray(n.scale);return b});gltf.nodes.forEach((n,i)=>{for(const j of n.children||[])nodes[i].add(nodes[j])});for(const n of nodes)if(!n.parent)root.add(n);
+const joints=gltf.skins[0].joints,bones=joints.map(i=>nodes[i]),rest=nodes.map(n=>({p:n.position.clone(),q:n.quaternion.clone(),s:n.scale.clone()}));
+function accessor(i){const a=gltf.accessors[i],b=gltf.bufferViews[a.bufferView];if(a.componentType!==5126)throw Error('Unsupported animation component');const width={SCALAR:1,VEC3:3,VEC4:4}[a.type],values=[];for(let k=0;k<a.count;k++)for(let j=0;j<width;j++)values.push(bin.readFloatLE((b.byteOffset||0)+(a.byteOffset||0)+k*(b.byteStride||width*4)+j*4));return values}
+const p='out/reference-comparison/comparison-clips.json',clips=JSON.parse(fs.readFileSync(p)).filter(c=>!c.id.startsWith('quaternius-'));
+for(const anim of gltf.animations.filter(a=>['Walk_Loop','Jog_Fwd_Loop','Sprint_Loop','Crouch_Fwd_Loop','Idle_Loop'].includes(a.name))){
+ nodes.forEach((n,i)=>{n.position.copy(rest[i].p);n.quaternion.copy(rest[i].q);n.scale.copy(rest[i].s)});
+ const tracks=anim.channels.map(c=>{const s=anim.samplers[c.sampler],path={translation:'position',rotation:'quaternion',scale:'scale'}[c.target.path],Ctor=path==='quaternion'?T.QuaternionKeyframeTrack:T.VectorKeyframeTrack;return new Ctor(nodes[c.target.node].uuid+'.'+path,accessor(s.input),accessor(s.output),s.interpolation==='STEP'?T.InterpolateDiscrete:T.InterpolateLinear)}),clip=new T.AnimationClip(anim.name,-1,tracks),mixer=new T.AnimationMixer(root);mixer.clipAction(clip).play();const frames=[];
+ for(let t=0;t<clip.duration;t+=1/60){mixer.setTime(t);root.updateMatrixWorld(true);frames.push({t,p:bones.map(b=>b.getWorldPosition(new T.Vector3()).toArray())})}
+ const rootIndex=bones.findIndex(b=>bones.indexOf(b.parent)<0);clips.push({id:'quaternius-'+anim.name,label:'CC0 Quaternius: '+anim.name,source:'Free Standard pack v3, original captured clip timing and proportions; keyframed animation, not an ML model',names:bones.map(b=>b.name),parents:bones.map(b=>bones.indexOf(b.parent)),rootIndex:Math.max(0,rootIndex),frames});console.log(anim.name,clip.duration,frames.length);mixer.stopAllAction();
+}
+fs.writeFileSync(p,JSON.stringify(clips));
