@@ -7,6 +7,7 @@
 namespace fpa::binding {bool findOwner(void*,Owner&) noexcept{return false;}}
 namespace {unsigned calls=0;void __fastcall fakePass(Object* o,void*,UpdateData*,unsigned){++calls;o->world.p[0]+=1;}}
 Object* __fastcall visibilityLeaf(Object*,void*){return nullptr;}
+void __cdecl fakeEcCamera(Object* node){++calls;node->world.p[1]+=2;}
 int main(){
     Transform t{};for(int i=0;i<3;i++)t.rotation.m[i][i]=1;t.scale=1;t.p[0]=70;t.p[1]=140;t.p[2]=210;
     assert(validTransform(t));auto before=t;
@@ -25,6 +26,10 @@ int main(){
     const Object visibilityBefore=node;visibilityOutput=tmpfile();assert(visibilityOutput);unsigned seen=0;bool comma=false;
     visibilityTree(&node,-1,0,seen,comma);fflush(visibilityOutput);rewind(visibilityOutput);memset(data,0,sizeof(data));fread(data,1,sizeof(data)-1,visibilityOutput);fclose(visibilityOutput);visibilityOutput=nullptr;
     assert(seen==1&&strstr(data,"\"flags\":1")&&strstr(data,"\"worldScale\":0"));assert(!memcmp(&node,&visibilityBefore,sizeof(node)));
+    FILE* ef=tmpfile();assert(ef);ecNode(ef,&node,true);fflush(ef);rewind(ef);memset(data,0,sizeof(data));fread(data,1,sizeof(data)-1,ef);fclose(ef);
+    assert(strstr(data,"\"ancestorHidden\":true")&&strstr(data,"\"world\":null"));assert(!memcmp(&node,&visibilityBefore,sizeof(node)));
+    originalEcCamera=&fakeEcCamera;ecFailed=true;const unsigned priorCalls=calls;
+    observeEcCamera(&node);assert(calls==priorCalls+1&&node.world.p[1]==142);assert(node.local.scale==0);
     t.p[0]=NAN;assert(!validTransform(t));
     PluginInfo info{};assert(!FOSEPlugin_Query(nullptr,&info));
     puts("pose capture coordinate conversion, escaping and read-only hook chaining passed");

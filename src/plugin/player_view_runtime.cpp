@@ -65,17 +65,21 @@ bool configure() noexcept {
  bobMetres=setting(ini,L"BobCentimeters",L"1.2",3)*.01;rollRadians=setting(ini,L"RollDegrees",L"1.25",3)*.0174532925199433;sideMetres=setting(ini,L"SwayCentimeters",L"0.5",2)*.01;return true;
 }
 bool bodyEnabled() noexcept {return visibleBody&&enabled&&!faulted&&GetModuleHandleW(L"FOSE_EnhancedCamera.dll")!=nullptr;}
+// EC remains the camera owner when the animation adapter is toggled off.
+// Do not reconstruct Camera1st from native locals during that handoff.
+bool externalCameraOwnsView(bool moduleLoaded) noexcept {return externalHeadCamera&&moduleLoaded;}
 bool target(void* node) noexcept {__try {auto p=player();if(!p)return false;auto root=read<Object*>(p,0x5F0);return root&&owned(static_cast<Object*>(node),root);}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
 void before(void* node) noexcept {__try {
  // Enhanced Camera owns the final head-relative transform. Reconstructing it
  // from Camera1st's native parent/local pose would overwrite that placement.
- if(externalHeadCamera&&bodyEnabled()){previousCamera=nullptr;reset();return;}
+ if(externalCameraOwnsView(GetModuleHandleW(L"FOSE_EnhancedCamera.dll")!=nullptr)){previousCamera=nullptr;reset();return;}
+ if(!configured||!enabled||faulted){previousCamera=nullptr;reset();return;}
  unsigned visited=0;auto c=camera(static_cast<Object*>(node),0,visited);
  if(c&&c==previousCamera){Transform native{};if(nativeWorld(c,native))c->world=native;}
  else reset();previousCamera=nullptr;
  }__except(EXCEPTION_EXECUTE_HANDLER){faulted=true;reset();}}
 void after(void* node) noexcept {__try {
- if(externalHeadCamera&&bodyEnabled()){previousCamera=nullptr;reset();return;}
+ if(externalCameraOwnsView(GetModuleHandleW(L"FOSE_EnhancedCamera.dll")!=nullptr)){previousCamera=nullptr;reset();return;}
  auto p=player();if(!allowed(p)){reset();return;}
  unsigned visited=0;auto c=camera(static_cast<Object*>(node),0,visited);if(!c||!c->parent)return;
  auto anim=read<void*>(p,0x5EC);if(!anim)return;const double time=read<float>(anim,0xD0),dt=*reinterpret_cast<float*>(0x1090BAC);

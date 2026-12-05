@@ -11,9 +11,730 @@
 #include <limits>
 namespace fpa::binding {bool findOwner(void*,Owner& result) noexcept {result={};return false;}}
 Object* __fastcall leaf(Object*,void*){return nullptr;}
+Object* __fastcall chaseTestNode(Object* p,void*){return p;}
+fpa::enhanced_camera::CameraFrame testCameraFrame{};
+bool testCameraAvailable=true;unsigned testCameraQueries=0;
+bool testBodyCamera(fpa::enhanced_camera::CameraFrame& out){++testCameraQueries;out=testCameraFrame;return testCameraAvailable;}
+struct BoundsFixture {
+ Object object;unsigned pad9c{};Object** children{};unsigned short capacity{},size{},grow{},pad{};
+ fpa::Vec3 center{},modelCenter{};double radius{},modelRadius{};bool geometry{},fixed{};unsigned updates{};
+};
+static_assert(offsetof(BoundsFixture,children)==0xA0&&offsetof(BoundsFixture,size)==0xA6);
+Object* __fastcall boundsFixtureNode(Object* node,void*){return reinterpret_cast<BoundsFixture*>(node)->geometry?nullptr:node;}
+void updateFixtureBounds(Object* node){
+ auto& f=*reinterpret_cast<BoundsFixture*>(node);++f.updates;if(f.fixed)return;
+ if(f.geometry){f.center=position(node->world)+rotate(runtime::rotation(node->world.rotation),f.modelCenter)*node->world.scale;f.radius=f.modelRadius*std::abs(node->world.scale);return;}
+ f.radius=0;
+ for(unsigned i=0;i<f.size;i++)if(f.children[i]){
+  const auto& c=*reinterpret_cast<BoundsFixture*>(f.children[i]);if(c.radius<=0)continue;
+  if(f.radius==0){f.center=c.center;f.radius=c.radius;continue;}
+  const Vec3 delta=c.center-f.center;const double d=length(delta);
+  if(d+c.radius<=f.radius)continue;
+  if(d+f.radius<=c.radius){f.center=c.center;f.radius=c.radius;continue;}
+  const double radius=(d+f.radius+c.radius)*.5;if(d>1e-12)f.center=f.center+delta*((radius-f.radius)/d);f.radius=radius;
+ }
+}
 unsigned calls=0;
 void __fastcall original(Object*,void*,UpdateData*,unsigned){calls++;}
 int main(int argc,char** argv){
+
+ if(argc>1&&!strcmp(argv[1],"--weapon-support-grips")){
+  Object graph[22]{};count=22;int indices[21];Transform identity{};identity.scale=1;
+  for(int k=0;k<3;k++)identity.rotation.m[k][k]=1;
+  const int parents[]={-1,0,1,2,3,0,5,6,7,2,9,10,11,0,13,14,15,2,17,18,19,20};
+  Vec3 points[22]{};points[3]={0,1.55,0};points[4]={0,1.75,0};
+  for(int side=0;side<2;side++){double sign=side?1.:-1.;int c=side?17:9;
+   points[c]={sign*.07,1.4,0};points[c+1]={sign*.2,1.4,0};points[c+2]={sign*.23,1.15,-.1};points[c+3]={sign*.12,1.15,-.4};}
+  points[21]=points[20]+Vec3{0,0,-.15};
+  for(int i=0;i<21;i++)indices[i]=i;
+  double largestDrop=0;
+  for(double yaw:{0.,.9,-2.4})for(bool view:{false,true})for(unsigned frame=0;frame<120;frame++){
+   actorVisibleFirstPerson=view;const Quat heading{std::cos(yaw*.5),0,std::sin(yaw*.5),0};
+   for(unsigned i=0;i<count;i++){graph[i].world=identity;graph[i].world.rotation=rotated(identity.rotation,heading);setPosition(graph[i].world,rotate(heading,points[i]));nodes[i]={&graph[i],graph[i].world,graph[i].world,parents[i]};}
+   const auto head=graph[4].world,neck=graph[3].world,gun=graph[21].world;
+   weapon_support::Output output{};output.leftShoulderDrop=.04+.02*std::sin(frame*.1);output.rightShoulderDrop=.05;output.spinePitch=.02;output.spineRoll=.01;
+   applyShoulderSupportPose(indices,heading,output);
+   assert(!memcmp(&head,&graph[4].world,sizeof(Transform))&&!memcmp(&neck,&graph[3].world,sizeof(Transform)));
+   assert(length(position(graph[21].world)-position(gun))<1e-5);
+   assert(length(position(graph[12].world)-rotate(heading,points[12]))<1e-5&&length(position(graph[20].world)-rotate(heading,points[20]))<1e-5);
+   for(int side=0;side<2;side++){int c=side?17:9;largestDrop=std::max(largestDrop,points[c+1].y-position(graph[c+1].world).y);
+    for(int j=0;j<3;j++)assert(std::abs(length(position(graph[c+j+1].world)-position(graph[c+j].world))-length(points[c+j+1]-points[c+j]))<1e-5);}
+   for(int row=0;row<3;row++)for(int col=0;col<3;col++)assert(std::abs(graph[21].world.rotation.m[row][col]-gun.rotation.m[row][col])<1e-5);
+  }
+  assert(largestDrop>.004);actorVisibleFirstPerson=false;
+  for(unsigned i=0;i<count;i++){graph[i].world=identity;setPosition(graph[i].world,points[i]);}
+  setPosition(graph[19].world,{.2,1.4,-.3});setPosition(graph[20].world,{.2,1.4,-.6});
+  const auto straightShoulder=graph[18].world,straightHand=graph[20].world,straightGun=graph[21].world;
+  weapon_support::Output unsafeReach{};unsafeReach.rightShoulderDrop=.08;applyShoulderSupportPose(indices,Quat{},unsafeReach);
+  assert(!memcmp(&straightShoulder,&graph[18].world,sizeof(Transform))&&!memcmp(&straightHand,&graph[20].world,sizeof(Transform))&&!memcmp(&straightGun,&graph[21].world,sizeof(Transform)));
+
+  puts("Shoulder support moves shoulders while preserving arm lengths, both grips, gun frame and EC head in both views");return 0;
+ }
+
+ if(argc>1&&!strcmp(argv[1],"--npc-transition-capture")){
+  BoundsFixture branch{},bones[21]{};void* table[4]{};table[3]=reinterpret_cast<void*>(&boundsFixtureNode);
+  branch.object.name="Bip01 NonAccum";branch.object.vtable=table;
+  branch.object.world.scale=branch.object.local.scale=1;
+  for(unsigned k=0;k<3;k++)branch.object.world.rotation.m[k][k]=branch.object.local.rotation.m[k][k]=1;
+  Object* children[21]{};branch.children=children;branch.size=21;
+  for(unsigned j=0;j<21;j++){bones[j].object=branch.object;bones[j].object.name=names[j];bones[j].object.parent=&branch.object;bones[j].geometry=true;setPosition(bones[j].object.world,{double(j)*.01,1,0});children[j]=&bones[j].object;}
+  unsigned char actor[0x40]{};binding::Owner owner{};owner.actor=actor;
+  *reinterpret_cast<float*>(actor+0x2C)=70;
+  npc_capture::Snapshot sample{};Transform before[21]{};for(unsigned j=0;j<21;j++)before[j]=bones[j].object.world;
+  assert(npc_capture::snapshot(&branch.object,owner,sample));assert(sample.valid&&sample.root.x==1);
+  for(unsigned j=0;j<21;j++){assert(!memcmp(&before[j],&bones[j].object.world,sizeof(Transform)));assert(sample.joints[j].parentValid);assert(std::abs(sample.joints[j].p.x-(double(j)*.01-1))<1e-6);}
+  bones[0].object.name="missing";assert(!npc_capture::snapshot(&branch.object,owner,sample));bones[0].object.name=names[0];
+  bones[0].object.parent=nullptr;assert(!npc_capture::snapshot(&branch.object,owner,sample));
+  puts("NPC recorder snapshots preserve poses and reject missing/reparented joints");return 0;
+ }
+
+ if(argc>1&&!strcmp(argv[1],"--pose-bound-publication")){
+  BoundsFixture world{},actor{},bip{},nonAccum{},gun{},part{},sibling{},replacement{};
+  void* vtable[4]{};vtable[3]=reinterpret_cast<void*>(&boundsFixtureNode);
+  for(auto* f:{&world,&actor,&bip,&nonAccum,&gun,&part,&sibling,&replacement}){
+   f->object.vtable=vtable;f->object.world.scale=f->object.local.scale=1;
+   for(unsigned k=0;k<3;k++)f->object.world.rotation.m[k][k]=f->object.local.rotation.m[k][k]=1;
+  }
+  part.geometry=sibling.geometry=replacement.geometry=true;part.modelCenter={.1,0,0};part.modelRadius=.05;sibling.modelRadius=.3;replacement.modelRadius=.07;
+  actor.object.parent=&world.object;bip.object.parent=&actor.object;nonAccum.object.parent=&bip.object;gun.object.parent=&nonAccum.object;part.object.parent=&gun.object;sibling.object.parent=&actor.object;replacement.object.parent=&gun.object;
+  Object* actorChildren[]={&bip.object,&sibling.object};actor.children=actorChildren;actor.size=2;
+  Object* bipChildren[]={&nonAccum.object};bip.children=bipChildren;bip.size=1;
+  Object* branchChildren[]={&gun.object};nonAccum.children=branchChildren;nonAccum.size=1;
+  Object* gunChildren[]={&part.object};gun.children=gunChildren;gun.size=1;
+  setPosition(gun.object.world,{1,0,0});setPosition(part.object.world,{1,0,0});setPosition(sibling.object.world,{-2,0,0});
+  setPosition(gun.object.local,{1,0,0});
+  updateFixtureBounds(&part.object);updateFixtureBounds(&gun.object);updateFixtureBounds(&nonAccum.object);updateFixtureBounds(&bip.object);updateFixtureBounds(&sibling.object);updateFixtureBounds(&actor.object);
+  auto seed=[&](){count=3;nodes[0]={&nonAccum.object,nonAccum.object.world,nonAccum.object.world,-1,nonAccum.object.local,nonAccum.object.local,false};nodes[1]={&gun.object,gun.object.world,gun.object.world,0,gun.object.local,gun.object.local,false};nodes[2]={&part.object,part.object.world,part.object.world,1,part.object.local,part.object.local,false};};
+  seed();boundsUpdater=updateFixtureBounds;currentBoundRoot=&actor.object;actorIsPlayer=true;lastSkeleton=&nonAccum.object;
+  const auto nativePart=part.object.world;const auto nativeCenter=part.center;const unsigned siblingUpdates=sibling.updates;
+  transform(1,{},Vec3{0,1,0});commitPose(true);
+  assert(length(part.center-nativeCenter-Vec3{0,1,0})<1e-6);
+  assert(length(gun.center-part.center)<1e-9&&length(nonAccum.center-part.center)<1e-9&&length(bip.center-part.center)<1e-9);
+  assert(length(actor.center-part.center)+part.radius<=actor.radius+1e-8);
+  assert(length(actor.center-sibling.center)+sibling.radius<=actor.radius+1e-8);
+  assert(sibling.updates==siblingUpdates&&world.updates==0); // aggregate siblings, never refresh outside actor
+  restore(&nonAccum.object);assert(count==0&&length(part.center-nativeCenter)<1e-6&&!memcmp(&part.object.world,&nativePart,sizeof(Transform)));
+  // F8/view restoration must tolerate a detached/freed old attachment. The
+  // refreshed tree contains a replacement, while Saved[] retains poison.
+  seed();transform(1,{},Vec3{0,.5,0});commitPose(true);
+  gunChildren[0]=&replacement.object;setPosition(replacement.object.world,{1,.2,0});const auto replacementPose=replacement.object.world;
+  nodes[2].node=reinterpret_cast<Object*>(1);restore(&nonAccum.object);
+  assert(replacement.updates==1&&!memcmp(&replacement.object.world,&replacementPose,sizeof(Transform)));
+  assert(length(actor.center-replacement.center)+replacement.radius<=actor.radius+1e-8&&world.updates==0);
+  // Rollback repairs metadata as well as worlds; fixed policy stays native.
+  gunChildren[0]=&part.object;part.object.world=nativePart;seed();transform(1,{},Vec3{0,.4,0});commitPose(true);rollbackGuarded();
+  assert(length(part.center-nativeCenter)<1e-6);
+  seed();part.fixed=true;const auto fixed=part.center;transform(1,{},Vec3{0,.2,0});commitPose(true);assert(length(part.center-fixed)<1e-9);
+  boundsUpdater=nullptr;currentBoundRoot=nullptr;
+  puts("Pose bounds: leaf-first publication and actor-parent aggregation, native restoration/rollback, detached attachment safety and fixed policy passed");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--body-weapon-routing")){
+  weaponFrame={};weaponFrame.form=reinterpret_cast<void*>(17);weaponFrame.drawn=true;weaponFrame.mode=weapon_motion::Mode::relaxed;
+  struct Case{unsigned type,reload;bool native;};
+  for(auto c:{Case{3,0,false},Case{3,1,false},Case{4,5,false},Case{3,3,true},Case{3,6,true},Case{5,3,true},Case{6,0,true},Case{8,2,true},Case{9,0,true}})
+   for(bool view:{false,true})for(bool airborne:{false,true}){
+    actorVisibleFirstPerson=view;weaponFrame.type=c.type;weaponFrame.reloadKind=c.reload;
+    assert(nativeGunBodyController(airborne)==c.native);
+   }
+  actorVisibleFirstPerson=false;
+  puts("Body weapon routing: pistols retain overlay and long guns retain native-body handling in ground/air passes, independent of EC camera view");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--recorded-camera-basis")){
+  // PID27748 tick8505750, actual post-EC camera argument and both gun frames.
+  Transform identity{};identity.rotation.m[0][0]=identity.rotation.m[1][1]=identity.rotation.m[2][2]=1;identity.scale=1;
+  Transform camera=identity,bodyWeapon=identity,sourceCamera=identity,sourceWeapon=identity;
+  setPosition(camera,{-48.8094622,182.8763393,291.4361886});camera.rotation=rotated(identity.rotation,{-0.24705462,-0.04408493,0.95294546,-0.17004552});
+  setPosition(bodyWeapon,{-48.7414934,182.8654018,291.7780971});bodyWeapon.rotation=rotated(identity.rotation,{0.69063541,0.53510451,-0.24115146,0.42253031});
+  setPosition(sourceCamera,{-48.8094622,182.8763393,291.4361886});sourceCamera.rotation=rotated(identity.rotation,{-0.24707991,-0.043943,0.95304299,-0.16949808});
+  setPosition(sourceWeapon,{-48.6628592,182.9266462,291.9174944});sourceWeapon.rotation=rotated(identity.rotation,{0.69415851,0.52267286,-0.23651142,0.4347636});
+
+  WeaponViewReference reference{sourceCamera,sourceWeapon,nullptr,nullptr,0,true};
+  weapon_motion::Targets target{};target.hand[1]=position(bodyWeapon);target.hand[0]=target.hand[1]+Vec3{.1,.1,.2};
+  const auto original=target;
+  const auto source=rotate(inverse(runtime::rotation(sourceCamera.rotation)),position(sourceWeapon)-position(sourceCamera));
+  assert(source.x>.10&&source.x<.12&&source.y<-.11&&source.y>-.14&&source.z<-.47&&source.z>-.49);
+  assert(mapBodyWeaponView(camera,bodyWeapon,reference,target));
+  // EC argument is CameraNode, NOT NiCamera. BSSceneGraph's actual camera
+  // child uses this verified fixed LOCAL engine matrix (AAF1A0 constructor).
+  probe::Matrix child{};child.m[0][2]=child.m[1][0]=child.m[2][1]=1;
+  const Quat renderedCamera=runtime::rotation(camera.rotation)*runtime::rotation(child);
+  const auto view=rotate(inverse(renderedCamera),target.hand[1]-position(camera));
+  // Actual NiCamera axes after composing its child: +X forward,+Y right,-Z up.
+  assert(view.x>.47&&view.x<.49&&view.y>.10&&view.y<.12&&view.z>.11&&view.z<.14);
+  assert(std::abs(length(target.hand[0]-target.hand[1])-length(original.hand[0]-original.hand[1]))<1e-6);
+  puts("Recorded camera basis: EC camera-parent mapping yields 48cm-forward/12cm-down in actual NiCamera child frame, without double basis conversion");return 0;
+ }
+ if(argc>1&&(!strcmp(argv[1],"--recorded-weapon-reach")||!strcmp(argv[1],"--body-hold-reference-independence")||!strcmp(argv[1],"--pistol-hold-reference-independence")||!strcmp(argv[1],"--airborne-sidearm-carry"))){
+  const bool airReplay=!strcmp(argv[1],"--airborne-sidearm-carry");
+  const bool pistolOverlay=airReplay||!strcmp(argv[1],"--pistol-hold-reference-independence");
+  // PID10664 tick6334312: exact body joint positions and observed FP
+  // camera-to-weapon translation, in metres relative to Scene Root.
+  // Historical FP rotations/final EC camera were not recorded, so this is
+  // explicitly a translation/reach replay, not proof of rendered alignment.
+  const Vec3 points[]={
+   {.1216285714,1.4292857143,.1432857143},{.1573714286,1.201,.2334285714},{-.0178571429,1.228,.4222857143},
+   {-.1594857143,1.4065714286,-.1204285714},{-.2635857143,1.1835714286,-.1511428571},{-.2081571429,1.178,.1018571429},
+   {-.1627428571,1.1255714286,.1961428571}};
+  Object graph[7]{},scene{};count=7;
+  Transform identity{};identity.rotation.m[0][0]=identity.rotation.m[1][1]=identity.rotation.m[2][2]=1;identity.scale=1;
+  scene.world=identity;currentBodyViewRoot=&scene;
+  const int parents[]={-1,0,1,-1,3,4,5};
+  for(unsigned i=0;i<count;i++){graph[i].world=identity;setPosition(graph[i].world,points[i]);nodes[i]={&graph[i],graph[i].world,graph[i].world,parents[i]};}
+  graph[6].name="Weapon";int indices[21]{};indices[10]=0;indices[11]=1;indices[12]=2;indices[18]=3;indices[19]=4;indices[20]=5;
+  weaponFrame={};weaponFrame.type=3;weaponFrame.drawn=true;weaponFrame.mode=weapon_motion::Mode::relaxed;weaponFrame.form=reinterpret_cast<void*>(17);
+  actorVisibleFirstPerson=true;actorIsPlayer=true;logPath[0]=0;bodyCameraProvider=testBodyCamera;testCameraAvailable=true;
+  testCameraFrame={};testCameraFrame.valid=true;testCameraFrame.bodyRoot=&scene;testCameraFrame.tick=GetTickCount64();
+  testCameraFrame.position={.0203142857,1.6907142857,.303};
+  weaponViewReference={identity,identity,nullptr,weaponFrame.form,GetTickCount64(),true};
+  setPosition(weaponViewReference.weapon,{-.0580571429,-.1155714286,.3268571429});
+  currentBodyViewPosition={};currentBodyViewYaw=0;
+  const Vec3 wantedGun=testCameraFrame.position+position(weaponViewReference.weapon);
+  const Vec3 wantedHand=points[5]+wantedGun-points[6];
+  const double a=length(points[4]-points[3]),b=length(points[5]-points[4]);
+  assert(length(wantedHand-points[3])-(a+b)>.18); // real overreach case
+  Transform baseline[120][7]{};double peak=0;
+  for(unsigned run=0;run<3;run++){
+   poseTransition={};nativeRifleAirborne=false;actorGrounded=true;
+   nativeRifleDynamics={};nativeRifleWeight={};nativeRifleSway={};nativeRifleRecoil={};nativeRifleSession=0;
+   pistolWeight={};pistolLoadForm=nullptr;pistolSway={};pistolRecoil={};weaponFilter={};weaponDynamics={};weaponSession=0;
+   for(unsigned frame=0;frame<120;frame++){
+    const double time=1+frame/60.;const Vec3 bob{.03*std::sin(time*4),.02*std::sin(time*8),.04*frame/60.};
+    currentBodyViewPosition=bob; // authoritative actor translation drives load, independently of FP camera
+    for(unsigned i=0;i<count;i++){graph[i].world=identity;setPosition(graph[i].world,points[i]+bob);nodes[i].base=graph[i].world;}
+    nativeRifleAirborne=airReplay&&frame>=60;actorGrounded=!nativeRifleAirborne;
+    transitionSource=nativeRifleAirborne?PoseSource::nativeAir:PoseSource::proceduralGround;
+    if(nativeRifleAirborne){
+     // Native jump raises the gun arm by 0.9rad. The held gun should keep
+     // its accepted body carry while native torso/legs remain authoritative.
+     transform(3,rotationExp({.9,0,0}));
+     for(unsigned i=0;i<count;i++)nodes[i].base=graph[i].world;
+     assert(length(position(graph[5].world)-points[5]-bob)>.15);
+    }
+    setVisibleFirstPerson(run==0?false:run==1?true:frame%2==0);
+    // One plausible and one impossible hidden-FP pose: neither may steer
+    // the actual body or attenuate its procedural response by camera view.
+    setPosition(weaponViewReference.weapon,run==2?Vec3{900,-400,700}:Vec3{-.058,-.115,.327});
+    weaponViewReference.weapon.rotation=rotated(identity.rotation,{std::cos(frame*.1),0,std::sin(frame*.1),0});
+    weaponFrame.mode=frame>=30&&frame<36?weapon_motion::Mode::fire:weapon_motion::Mode::relaxed;
+    weaponFrame.phase=frame>=30&&frame<36?(frame-30)/6.:0;
+    weaponFrame.loaded=frame<30?12:11;
+    if(pistolOverlay)applyWeapon(indices,0,time);else applyNativeRifle(indices,0,time,frame==0);
+    const Vec3 shoulder=position(graph[3].world),elbow=position(graph[4].world),hand=position(graph[5].world),gun=position(graph[6].world);
+    assert(std::abs(length(elbow-shoulder)-a)<1e-5&&std::abs(length(hand-elbow)-b)<1e-5);
+    const Vec3 socket=rotate(inverse(runtime::rotation(graph[5].world.rotation)),gun-hand);
+    assert(length(socket-(points[6]-points[5]))<1e-5);
+    if(!pistolOverlay)assert(length(position(graph[2].world)-points[2]-bob)<1e-6);
+    peak=std::max(peak,length(gun-points[6]-bob));
+    if(nativeRifleAirborne){
+     assert(poseTransition.sidearmCarry.valid);
+     assert(length(hand-points[5]-bob)<.10);
+     // The free arm is native; the gun arm continues actual weight response.
+     if(frame>90)assert(length(position(graph[2].world)-points[2]-bob)<1e-5);
+    }
+    for(unsigned i=0;i<count;i++)if(run==0)baseline[frame][i]=graph[i].world;else assert(!memcmp(&baseline[frame][i],&graph[i].world,sizeof(Transform)));
+   }
+  }
+  if(airReplay){
+   weapon_motion::Input input{};input.type=3;input.mode=weapon_motion::Mode::relaxed;input.time=4;
+   input.walk[1]=proceduralWalkingArm(indices,18);const auto authored=input.walk[1];
+   const auto accepted=poseTransition.sidearmCarry;
+   session++;preserveAirSidearmCarry(input,indices);assert(!poseTransition.sidearmCarry.valid&&length(input.walk[1].hand-authored.hand)<1e-9);session--;
+   poseTransition.sidearmCarry=accepted;weaponFrame.form=reinterpret_cast<void*>(19);preserveAirSidearmCarry(input,indices);assert(!poseTransition.sidearmCarry.valid);weaponFrame.form=reinterpret_cast<void*>(17);
+   for(auto mode:{weapon_motion::Mode::aim,weapon_motion::Mode::reload,weapon_motion::Mode::equip}){poseTransition.sidearmCarry=accepted;input.mode=mode;preserveAirSidearmCarry(input,indices);assert(!poseTransition.sidearmCarry.valid);}
+   input.mode=weapon_motion::Mode::relaxed;poseTransition.sidearmCarry={};preserveAirSidearmCarry(input,indices);assert(length(input.walk[1].hand-authored.hand)<1e-9);
+   nativeRifleAirborne=false;actorGrounded=true;
+  }
+  assert(peak>.001); // response was exercised, not disabled to pass equality
+  if(!pistolOverlay){weaponFrame.mode=weapon_motion::Mode::reload;
+  Transform beforeReload[7];for(unsigned i=0;i<count;i++)beforeReload[i]=graph[i].world;
+  applyNativeRifle(indices,0,4,false);
+  for(unsigned i=0;i<count;i++)assert(!memcmp(&beforeReload[i],&graph[i].world,sizeof(Transform)));}
+  bodyCameraProvider=latestBodyCamera;actorVisibleFirstPerson=false;currentBodyViewRoot=nullptr;
+  puts(pistolOverlay?"Pistol body overlay: 120-frame response identical across views and FP references; native lengths/socket retained":"Native gun body hold: 120-frame response identical across views and FP references; native lengths/socket retained and reload untouched");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--melee-axial-reference")){
+  Object graph[21]{};int indices[21];count=21;
+  Transform identity{};identity.scale=1;for(int k=0;k<3;k++)identity.rotation.m[k][k]=1;
+  const int parents[]={-1,0,1,2,3,0,5,6,7,2,9,10,11,0,13,14,15,2,17,18,19};
+  Vec3 neutral[21]{};neutral[1]={0,1,0};neutral[2]={0,1.2,.035};neutral[3]={0,1.5,0};neutral[4]={0,1.7,.012};
+  neutral[9]={-.08,1.4,0};neutral[17]={.08,1.4,0};neutral[10]={-.21,1.37,0};neutral[18]={.21,1.37,0};
+  const Quat source=rotationExp({-.22,0,0})*rotationExp({0,.31,0});
+  const Quat arbitraryBoneAxes=rotationExp({.5,.2,-.8});Vec3 desired[21];
+  for(int i=0;i<21;i++){indices[i]=i;desired[i]=rotate(source,neutral[i]);}
+  for(double captureYaw:{-.8,0.,.8})for(bool nativeAction:{false,true}){
+   const Quat capture=source*rotationExp({0,captureYaw,0});
+   for(int i=0;i<21;i++){
+    graph[i].world=identity;setPosition(graph[i].world,rotate(capture,neutral[i]));
+    graph[i].world.rotation=rotated(identity.rotation,capture*arbitraryBoneAxes);
+    graph[i].parent=parents[i]>=0?&graph[parents[i]]:nullptr;nodes[i]={&graph[i],graph[i].world,graph[i].world,parents[i]};
+   }
+   Transform before[21];for(int i=0;i<21;i++)before[i]=graph[i].world;
+   if(neutralMeleeTorso(!nativeAction,nativeAction,32|128)){
+    alignMeleeChest(indices,desired);
+    // Production resolves source segment directions after chest framing;
+    // include a curved spine so axial correction cannot hide segment drift.
+    for(int start:{1,2,3})aim(start,start+1,desired[start+1]-desired[start]);
+   }
+   if(nativeAction){for(int i=0;i<21;i++)assert(!memcmp(&before[i],&graph[i].world,sizeof(Transform)));continue;}
+   for(int i:{1,2,3,9,17})assert(length(position(graph[i].world)-desired[i])<2e-6);
+   const Quat actual=runtime::rotation(graph[2].world.rotation),expected=source*arbitraryBoneAxes;
+   assert(std::abs(actual.w*expected.w+actual.x*expected.x+actual.y*expected.y+actual.z*expected.z)>.999999);
+   assert(!memcmp(&before[0],&graph[0].world,sizeof(Transform)));
+   const auto headBefore=runtime::rotation(before[4].rotation),headAfter=runtime::rotation(graph[4].world.rotation);
+   assert(std::abs(headBefore.w*headAfter.w+headBefore.x*headAfter.x+headBefore.y*headAfter.y+headBefore.z*headAfter.z)>.999999);
+   for(double sign:{-1.,1.}){
+    const Vec3 reference=rotate(rotationExp({0,captureYaw,0}),{sign*.13,-.03,0});
+    const Vec3 corrected=neutralMeleeShoulder(reference,sign);
+    assert(length(corrected-Vec3{sign*.13,-.03,0})<1e-9);
+    assert(std::abs(length(corrected)-length(reference))<1e-12);
+   }
+  }
+  assert(!neutralMeleeTorso(true,false,32));
+  puts("Melee axial reference: captured +/- yaw removed with source tilt/twist and arbitrary bone axes; native actions/head orientation and shoulder lengths preserved");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--weapon-switch-torso")){
+  // The native armed capture leans 25 degrees. Source HOLD adds 15 degrees;
+  // composing the animated rest caused ~40 degrees permanently after switch.
+  Object graph[4]{};const int parents[]={-1,0,1,2};count=4;
+  Transform identity{};identity.rotation.m[0][0]=identity.rotation.m[1][1]=identity.rotation.m[2][2]=1;identity.scale=1;
+  const Vec3 captured=rotate(rotationExp({-.436332313,0,0}),{0,.23,0});
+  const auto source=rotationExp({-.261799388,0,0});
+  for(unsigned frame=0;frame<120;frame++){
+   // Repeatedly rebuilding from the same retained armed calibration must
+   // neither retain its hunch nor accumulate correction over weapon changes.
+   for(unsigned i=0;i<4;i++){graph[i].world=identity;setPosition(graph[i].world,captured*double(i));graph[i].parent=i?&graph[i-1]:nullptr;nodes[i]={&graph[i],graph[i].world,graph[i].world,parents[i]};}
+   for(int start=0;start<3;start++)aim(start,start+1,rotate(source,locomotionTorsoAnatomy(captured,32|128)));
+   const Vec3 torso=position(graph[3].world)-position(graph[0].world);
+   assert(std::abs(std::atan2(-torso.z,torso.y)-.261799388)<1e-5);
+   for(unsigned i=1;i<4;i++)assert(std::abs(length(position(graph[i].world)-position(graph[i-1].world))-.23)<1e-6);
+  }
+  assert(length(locomotionTorsoAnatomy(captured,32)-captured)<1e-12);
+  puts("Weapon-switch torso: captured armed lean is not added to 100STYLE neutral-relative spine/neck; native segment lengths and legacy basis retained");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--weapon-view-order")){
+  Object root{},branch{},camera{},weapon{};
+  Transform identity{};identity.rotation.m[0][0]=identity.rotation.m[1][1]=identity.rotation.m[2][2]=1;identity.scale=1;
+  for(auto* node:{&root,&branch,&camera,&weapon}){node->local=node->world=identity;}
+  branch.parent=&root;camera.parent=&root;weapon.parent=&branch;
+  setPosition(branch.local,{0,1,0});setPosition(camera.local,{0,1.7,0});setPosition(weapon.local,{.1,.5,-.4});
+  // Snapshot happens after NonAccum, before its camera sibling updates.
+  setPosition(camera.world,{100,100,100});setPosition(weapon.world,{-200,-200,-200});root.world.scale=.001f;
+  WeaponViewReference reference{};assert(makeWeaponViewReference(&root,&camera,&weapon,reinterpret_cast<void*>(17),1,reference));
+  assert(length(position(reference.weapon)-position(reference.camera)-Vec3{.1,-.2,-.4})<1e-6);
+  // Root visibility/reposition is irrelevant to a camera-relative reference.
+  root.local.scale=.001f;setPosition(root.local,{300,400,500});WeaponViewReference second{};
+  assert(makeWeaponViewReference(&root,&camera,&weapon,reinterpret_cast<void*>(17),2,second));
+  assert(!memcmp(&reference.camera,&second.camera,sizeof(Transform))&&!memcmp(&reference.weapon,&second.weapon,sizeof(Transform)));
+  weapon.parent=&weapon;assert(!makeWeaponViewReference(&root,&camera,&weapon,reinterpret_cast<void*>(17),3,second)&&!second.valid);
+  puts("FP view snapshot composes sibling camera and current weapon locals in shared root space; stale worlds/root hide scale cannot corrupt view offsets; cycles rejected");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--body-weapon-view")){
+  Transform camera{},weapon{},fpCamera{},fpWeapon{};
+  for(auto* t:{&camera,&weapon,&fpCamera,&fpWeapon}){t->rotation.m[0][0]=t->rotation.m[1][1]=t->rotation.m[2][2]=1;t->scale=1;}
+  setPosition(camera,{10,2,4});setPosition(weapon,{10.08,1.33,4});
+  setPosition(fpCamera,{-20,2,30});setPosition(fpWeapon,{-19.9,1.8,29.6});
+  weapon_motion::Targets target{};target.hand[1]={10.08,1.33,4};target.hand[0]={9.98,1.35,3.8};
+  target.pole[0]={9.7,1.6,4};target.pole[1]={10.3,1.6,4};
+  const auto original=target;const auto beforeCamera=camera,beforeWeapon=weapon;
+  WeaponViewReference reference{fpCamera,fpWeapon,nullptr,nullptr,0,true};
+  assert(mapBodyWeaponView(camera,weapon,reference,target));
+  const Vec3 wanted{10.1,1.8,3.6};
+  assert(length(target.hand[1]-wanted)<1e-5);
+  assert(std::abs(length(target.hand[0]-target.hand[1])-length(original.hand[0]-original.hand[1]))<1e-6);
+  assert(!memcmp(&camera,&beforeCamera,sizeof(camera))&&!memcmp(&weapon,&beforeWeapon,sizeof(weapon)));
+  // A detached reference cannot drag a body hand into another scene.
+  setPosition(reference.weapon,{300,0,0});const auto mapped=target;
+  assert(!mapBodyWeaponView(camera,weapon,reference,target));assert(!memcmp(&mapped,&target,sizeof(target)));
+  reference.weapon=fpWeapon;camera.rotation=rotated(camera.rotation,{std::cos(.35),0,std::sin(.35),0});
+  target=original;assert(mapBodyWeaponView(camera,weapon,reference,target));
+  const auto relative=rotate(inverse(runtime::rotation(camera.rotation)),target.hand[1]-position(camera));
+  assert(length(relative-(position(fpWeapon)-position(fpCamera)))<1e-5);
+  // Native view is input only, and tiny EC hidden-arm scales are not admitted.
+  camera.scale=.001f;assert(!mapBodyWeaponView(camera,weapon,reference,target));
+  // NiNode's child pointer is at A0, after four bytes following Object.
+  alignas(4) unsigned char rootStorage[0xB0]{};
+  auto scene=reinterpret_cast<Object*>(rootStorage);Object branch{},cameraNode{},gun{};
+  void* nodeVtable[4]{};nodeVtable[3]=reinterpret_cast<void*>(&chaseTestNode);
+  void* leafVtable[4]{};leafVtable[3]=reinterpret_cast<void*>(&leaf);
+  scene->vtable=nodeVtable;scene->name="Scene Root";
+  branch.vtable=leafVtable;branch.name="Bip01 NonAccum";branch.parent=scene;
+  cameraNode.vtable=leafVtable;cameraNode.name="Camera3rd";cameraNode.parent=scene;cameraNode.world=beforeCamera;
+  Object* children[]={&branch,&cameraNode};
+  *reinterpret_cast<Object***>(rootStorage+0xA0)=children;*reinterpret_cast<unsigned short*>(rootStorage+0xA6)=2;
+  gun.world=beforeWeapon;gun.name="Weapon";gun.parent=&branch;count=1;nodes[0]={&gun,gun.world,gun.world,-1};
+  currentBodyViewRoot=scene;actorVisibleFirstPerson=true;weaponFrame.form=reinterpret_cast<void*>(17);
+  scene->world=beforeCamera;setPosition(scene->world,{10,0,4});
+  testCameraFrame={};testCameraFrame.valid=true;testCameraFrame.bodyRoot=scene;testCameraFrame.tick=GetTickCount64();
+  testCameraFrame.position=position(beforeCamera);testCameraFrame.rotation=runtime::rotation(beforeCamera.rotation);
+  testCameraFrame.bodyPosition=position(scene->world);testCameraFrame.bodyRotation=runtime::rotation(scene->world.rotation);
+  testCameraFrame.actorPosition=position(scene->world);currentBodyViewPosition=testCameraFrame.actorPosition;currentBodyViewYaw=0;
+  bodyCameraProvider=testBodyCamera;
+  // Named Camera3rd is deliberately wrong: production must use the verified
+  // EC argument snapshot rather than searching this sibling node.
+  setPosition(cameraNode.world,{200,200,200});
+  weaponViewReference={fpCamera,fpWeapon,nullptr,weaponFrame.form,GetTickCount64(),true};
+  target=original;weaponViewReference.valid=false;const unsigned beforeQuery=testCameraQueries;
+  assert(!alignBodyWeaponView(target)&&testCameraQueries==beforeQuery+1); // lazy installation cannot deadlock on missing first reference
+  weaponViewReference.valid=true;
+  target=original;assert(find("Camera3rd")==-1);assert(alignBodyWeaponView(target));
+  assert(length(target.hand[1]-wanted)<1e-5);
+  Transform transported{};setPosition(scene->world,{10.2,0,4});assert(bodyViewCamera(transported));
+  assert(length(position(transported)-position(beforeCamera))<1e-5); // EC render-root displacement isn't actor movement
+  currentBodyViewPosition.x+=.2;assert(bodyViewCamera(transported));
+  assert(length(position(transported)-position(beforeCamera)-Vec3{.2,0,0})<1e-5);
+  testCameraAvailable=false;assert(!bodyViewCamera(transported));testCameraAvailable=true;
+  testCameraFrame.tick=GetTickCount64()-101;assert(!bodyViewCamera(transported));testCameraFrame.tick=GetTickCount64();
+  testCameraFrame.bodyRoot=&branch;assert(!bodyViewCamera(transported));testCameraFrame.bodyRoot=scene;
+  weaponViewReference.tick=GetTickCount64()-101;target=original;assert(!alignBodyWeaponView(target));
+  weaponViewReference.tick=GetTickCount64();weaponViewReference.form=nullptr;assert(!alignBodyWeaponView(target));
+  currentBodyViewRoot=nullptr;actorVisibleFirstPerson=false;bodyCameraProvider=latestBodyCamera;
+  puts("Full-body weapon view uses verified EC camera despite wrong sibling camera, transports actor motion but ignores EC transient render-root shifts, preserves grip, rejects missing/stale/wrong-root/weapon references");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--relaxed-wrist-frame")){
+  Object shoulder{},forearm{},hand{},weapon{};Object* graph[]={&shoulder,&forearm,&hand,&weapon};
+  count=4;int indices[21]{};indices[18]=0;indices[19]=1;indices[20]=2;
+  for(unsigned i=0;i<count;i++){
+   graph[i]->world.rotation.m[0][0]=graph[i]->world.rotation.m[1][1]=graph[i]->world.rotation.m[2][2]=1;
+   graph[i]->world.scale=1;setPosition(graph[i]->world,{.2,-.25*double(i),0});
+   nodes[i]={graph[i],graph[i]->world,graph[i]->world,int(i)-1};
+  }
+  const Quat expected{std::cos(.2),std::sin(.2),0,0};
+  hand.world.rotation=rotated(hand.world.rotation,expected);
+  const auto before=proceduralWalkingArm(indices,18);
+  for(double nativeTwist:{-.9,0.,.9}){
+   nodes[2].base.rotation=rotated(nodes[1].base.rotation,{std::cos(nativeTwist),0,std::sin(nativeTwist),0});
+   const auto walking=proceduralWalkingArm(indices,18);
+   assert(length(rotate(walking.wrist,{0,0,1})-rotate(expected,{0,0,1}))<1e-6);
+   assert(length(walking.hand-before.hand)<1e-9);
+   // Actual carry publication must retain the accepted hand frame while
+   // moving the native gun socket rigidly with that hand.
+   const auto socket=rotate(inverse(runtime::rotation(nodes[2].base.rotation)),position(nodes[3].base)-position(nodes[2].base));
+   carryHand(2,walking.wrist);
+   assert(length(position(weapon.world)-walking.hand-rotate(walking.wrist,socket))<1e-6);
+  }
+  puts("Relaxed pistol carry retains canonical walking wrist across native aim/idle twists and preserves gun socket");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--helper-handoff")){
+  Object root{},pelvis{};count=2;restCount=0;
+  for(auto* node:{&root,&pelvis}){node->world.rotation.m[0][0]=node->world.rotation.m[1][1]=node->world.rotation.m[2][2]=1;node->world.scale=1;setPosition(node->world,{0,1,0});}
+  nodes[0]={&root,root.world,root.world,-1};nodes[1]={&pelvis,pelvis.world,pelvis.world,0};
+  session=7;received=0;latest={};
+  assert(!canonicalPoseForResponse({},0,1,false)&&restCount==0);
+  // A prior calibrated pose must not replace a moving native handoff frame.
+  canonicalPose({},0,1,false);const auto reference=root.world;
+  for(unsigned frame=0;frame<4;frame++){
+   setPosition(root.world,{.02*frame,.85,0});setPosition(pelvis.world,{.02*frame,.85,0});
+   nodes[0].base=root.world;nodes[1].base=pelvis.world;
+   const auto native=root.world;received=123;latest.session=6;
+   assert(!canonicalPoseForResponse({},0,1,false));assert(!memcmp(&root.world,&native,sizeof(Transform)));
+   latest.session=7;received=0;
+   assert(!canonicalPoseForResponse({},0,1,false));assert(!memcmp(&root.world,&native,sizeof(Transform)));
+  }
+  latest.session=7;received=123;
+  assert(canonicalPoseForResponse({},0,1,false));assert(!memcmp(&root.world,&reference,sizeof(Transform)));
+  puts("Helper handoff: current native motion preserved until first matching-session response; stale session cannot publish calibration pose");return 0;
+ }
+
+ if(argc>1&&!strcmp(argv[1],"--cell-transition")){
+  Object bone{};void* table[4]{};table[3]=reinterpret_cast<void*>(&leaf);bone.vtable=table;
+  bone.world.rotation.m[0][0]=bone.world.rotation.m[1][1]=bone.world.rotation.m[2][2]=1;bone.world.scale=1;
+  setPosition(bone.world,{0,1,0});const auto base=bone.world;setPosition(bone.world,{.1,.8,0});
+  auto context=std::make_unique<ActorContext>();auto* retained=context.get();
+  binding::Owner owner{};owner.actor=reinterpret_cast<void*>(1);owner.loadedRoot=&bone;owner.cell=reinterpret_cast<void*>(2);owner.formId=20;
+  context->actor=owner.actor;context->root=owner.loadedRoot;context->cell=owner.cell;context->form=owner.formId;context->touched=GetTickCount64();
+  context->saved_lastSkeleton=&bone;context->saved_count=1;context->saved_nodes[0]={&bone,base,bone.world,-1};
+  context->saved_restCount=1;context->saved_rest[0].node=&bone;context->saved_canonicalStartup.samples=5;
+  context->saved_session=77;context->saved_latest.session=77;context->saved_latest.sequence=42;context->saved_received=123;
+  context->saved_lastTime=12;context->saved_resetPending=false;context->saved_terrainSession=77;context->saved_contactSession=77;context->saved_landingGate.flight=true;
+  actorContexts.emplace(owner.formId,std::move(context));
+  owner.cell=reinterpret_cast<void*>(3);
+  assert(contextFor(owner)==retained&&retained->cell==owner.cell);
+  assert(retained->saved_restCount==1&&retained->saved_canonicalStartup.samples==5);
+  assert(retained->saved_session==77&&retained->saved_latest.session==77&&retained->saved_latest.sequence==42&&retained->saved_received==123);
+  assert(retained->saved_lastTime==12&&!retained->saved_resetPending);
+  assert(!retained->saved_terrainSession&&!retained->saved_contactSession&&!retained->saved_landingGate.flight);
+  // Ownership must survive so the next native pass restores the previous
+  // correction. Losing this snapshot can bake the procedural pose into input.
+  retained->exchange();beforeGuarded(&bone);assert(!memcmp(&bone.world,&base,sizeof(Transform)));retained->exchange();
+  owner.loadedRoot=reinterpret_cast<void*>(4);
+  auto* replaced=contextFor(owner);
+  assert(!replaced||(replaced->root==owner.loadedRoot&&replaced->saved_restCount==0&&replaced->saved_session==0));
+  actorContexts.clear();
+  puts("Cell handoff: canonical/helper/ownership retained, terrain reset, native pose restored, genuine root replacement invalidated");return 0;
+ }
+
+ if(argc>1&&!strcmp(argv[1],"--locomotion-transition")){
+  assert(helperPoseFresh(300,100)&&!helperPoseFresh(351,100)&&!helperPoseFresh(99,100)&&!helperPoseFresh(0,0));
+  assert(nativeAirPoseRoute(1,true,false,0,false,false));assert(nativeAirPoseRoute(0,false,true,168,false,false));
+  assert(nativeAirPoseRoute(0,false,true,170,true,true));assert(!nativeAirPoseRoute(0,false,true,170,false,false));assert(!nativeAirPoseRoute(0,false,true,178,false,false));assert(!nativeAirPoseRoute(3,true,true,168,true,true));
+  Object outer{},bones[24]{};void* table[4]{};table[3]=reinterpret_cast<void*>(&leaf);
+  const probe::Matrix identity{{{1,0,0},{0,1,0},{0,0,1}}};outer.world={identity,{},1};currentBoundRoot=&outer;actorIsPlayer=true;actorVisibleFirstPerson=false;enabled=true;faulted=false;currentBodyViewPosition={};currentBodyViewYaw=0;count=24;
+  const int parent[]={-1,0,0,2,3,4,1,6,7,8,3,10,11,12,1,14,15,16,3,18,19,20,21,21};
+  const Vec3 positions[]={{0,0,0},{0,1,0},{0,1.1,0},{0,1.35,0},{0,1.55,0},{0,1.7,0},{-.12,.95,0},{-.12,.55,.05},{-.12,.15,0},{-.12,.15,-.15},{-.1,1.45,0},{-.3,1.45,0},{-.55,1.3,0},{-.75,1.2,0},{.12,.95,0},{.12,.55,.05},{.12,.15,0},{.12,.15,-.15},{.1,1.45,0},{.3,1.45,0},{.55,1.3,0},{.75,1.2,0},{.75,1.2,-.2},{.77,1.2,-.02}};
+  for(unsigned i=0;i<count;i++){bones[i].vtable=table;bones[i].name=i==0?"Bip01 NonAccum":i<22?names[i-1]:i==22?"Weapon":"Finger";bones[i].parent=parent[i]<0?&outer:&bones[parent[i]];bones[i].world={identity,{},1};setPosition(bones[i].world,positions[i]);bones[i].local=bones[i].world;nodes[i]={&bones[i],bones[i].world,bones[i].world,parent[i]};}
+  auto native=[&](bool air){for(unsigned i=0;i<count;i++){bones[i].world={identity,{},1};setPosition(bones[i].world,positions[i]);nodes[i].base=bones[i].world;}if(air){transform(7,rotationExp({2.,0,0}));transform(0,{},Vec3{0,-.16,0});}transitionProtectUpper=true;transitionPlanted[0]=false;transitionPlanted[1]=!air;};
+  auto run=[&](unsigned rate){poseTransition={};native(true);transitionSource=PoseSource::nativeAir;transitionTime=0;finishPoseTransition();const auto oldFoot=position(bones[8].world),oldHip=position(bones[1].world);native(false);const auto rawFoot=position(bones[8].world),contact=position(bones[16].world),grip=position(bones[22].world)-position(bones[21].world);transitionSource=PoseSource::proceduralGround;transitionTime=.01;finishPoseTransition();
+   assert(length(position(bones[8].world)-oldFoot)<1e-5&&length(position(bones[8].world)-rawFoot)>.3);assert(length(position(bones[1].world)-oldHip)<1e-5);assert(length(position(bones[16].world)-contact)<1e-5);assert(length(position(bones[22].world)-position(bones[21].world)-grip)<1e-5);
+   for(unsigned frame=1;frame<=rate/5;frame++){native(false);transitionTime=.01+double(frame)/rate;finishPoseTransition();assert(length(position(bones[16].world)-contact)<1e-5);assert(bones[22].world.scale==1);}
+   return position(bones[8].world);};
+  const auto at30=run(30),at60=run(60),at120=run(120);assert(length(at30-at60)<2e-4&&length(at60-at120)<2e-4);
+  // Helper restart supplies nativeWait, then a fresh reply reverses the blend
+  // before it settles. Both output position and inherited velocity stay finite.
+  for(const auto source:{PoseSource::nativeWait,PoseSource::proceduralGround,PoseSource::nativeAir,PoseSource::nativeWait}){
+   const auto lastFoot=position(bones[8].world),lastHip=position(bones[1].world);const double nextTime=poseTransition.time+.01;
+   native(source!=PoseSource::proceduralGround);transitionPlanted[0]=transitionPlanted[1]=false;transitionSource=source;transitionTime=nextTime;finishPoseTransition();
+   assert(length(position(bones[8].world)-lastFoot)<1e-5&&length(position(bones[1].world)-lastHip)<1e-5);assert(finite(poseTransition.pelvisVelocity));for(const auto& r:poseTransition.rotations)assert(finite(r.angularVelocity));
+  }
+  // Same-time source alternation holds prior output and never advances history.
+  const auto previousSource=poseTransition.source;const double previousTime=poseTransition.time;native(true);transitionSource=PoseSource::nativeAir;transitionTime=previousTime;finishPoseTransition();assert(poseTransition.source==previousSource&&poseTransition.time==previousTime);
+  // Large deferred translation remains bounded; native actor position untouched.
+  native(true);transform(0,{},Vec3{0,2,0});const auto beforeHip=position(bones[1].world);finishPoseTransition();assert(length(position(bones[1].world)-beforeHip)<=.25001&&length(currentBodyViewPosition)<1e-12);
+  // Unsafe release, rewind, teleport and graph replacement discard residuals.
+  transitionSource=PoseSource::unsafe;finishPoseTransition();assert(!poseTransition.initialized);native(true);transitionSource=PoseSource::nativeAir;transitionTime=1;finishPoseTransition();native(false);transitionSource=PoseSource::proceduralGround;transitionTime=.5;finishPoseTransition();assert(length(poseTransition.pelvisOffset.value)<1e-12);
+  currentBodyViewPosition={5,0,0};native(true);transitionSource=PoseSource::nativeAir;transitionTime=.51;finishPoseTransition();assert(length(poseTransition.pelvisOffset.value)<1e-12);
+  Object replacement=bones[0];for(unsigned i=1;i<count;i++)if(bones[i].parent==&bones[0])bones[i].parent=&replacement;nodes[0].node=&replacement;
+  transitionTime=.52;finishPoseTransition();assert(poseTransition.root==&replacement&&length(poseTransition.pelvisOffset.value)<1e-12);
+  for(unsigned i=1;i<count;i++)if(bones[i].parent==&replacement)bones[i].parent=&bones[0];nodes[0].node=&bones[0];
+  currentBodyViewPosition={};actorVisibleFirstPerson=true;poseTransition={};
+  native(true);outer.world={identity,{},1};transitionSource=PoseSource::nativeAir;transitionTime=0;finishPoseTransition();
+  // Native presentation shifts/rotates independently, but normalized anatomy does not.
+  const auto turn=rotationExp({0,.6,0});outer.world.rotation=rotated(identity,turn);setPosition(outer.world,{.4,.2,.3});native(true);for(unsigned i=0;i<count;i++){setPosition(bones[i].world,Vec3{.4,.2,.3}+rotate(turn,position(bones[i].world)));bones[i].world.rotation=rotated(bones[i].world.rotation,turn);nodes[i].base=bones[i].world;}
+  transitionTime=.05;finishPoseTransition();native(false);transitionSource=PoseSource::proceduralGround;transitionTime=.06;finishPoseTransition();assert(std::abs(position(bones[1].world).x)<1e-5&&std::abs(position(bones[1].world).y-.84)<1e-5);
+  puts("Locomotion handoff: real air/queued jump/landing routes, >90-degree swing continuity, planted ankle/grip preservation, 30/60/120Hz agreement, EC frame normalization and unsafe resets passed");return 0;
+ }
+
+ if(argc>1&&!strcmp(argv[1],"--startup")){
+  Object bones[23]{};void* table[4]{};table[3]=reinterpret_cast<void*>(&leaf);
+  int indices[21]{};count=22;restCount=0;canonicalStartup={};
+  for(unsigned i=0;i<23;i++){
+   bones[i].vtable=table;bones[i].world.rotation.m[0][0]=bones[i].world.rotation.m[1][1]=bones[i].world.rotation.m[2][2]=1;
+   bones[i].world.scale=1;setPosition(bones[i].world,{.2,1.+i*.01,0});bones[i].local=bones[i].world;
+   nodes[i]={&bones[i],bones[i].world,bones[i].world,i?0:-1};
+   if(i<21)indices[i]=int(i+1);
+  }
+  Transform coldNative[23]{};for(unsigned i=0;i<count;i++)coldNative[i]=bones[i].world;
+  assert(!canonicalReady(0,{},0,indices));
+  for(unsigned i=0;i<count;i++)assert(!memcmp(&bones[i].world,&coldNative[i],sizeof(Transform)));
+  for(int i=0;i<8;i++)assert(!canonicalReady(0,{},0,indices));
+  assert(canonicalStartup.samples==1&&restCount==0);
+  // The first native pose was displaced while loading. It must never become
+  // the permanent reference just because the render graph exists already.
+  for(unsigned i=0;i<count;i++){setPosition(bones[i].world,{0,1.+i*.01,0});nodes[i].base=bones[i].world;}
+  assert(!canonicalReady(.04,{},0,indices));
+  for(unsigned i=0;i<count;i++)assert(!memcmp(&bones[i].world,&nodes[i].base,sizeof(Transform)));
+  assert(!canonicalReady(.08,{},0,indices));
+  assert(!canonicalReady(.12,{},0,indices));
+  assert(canonicalReady(.17,{},0,indices));canonicalPose({},0,1,false);
+  assert(restCount==22&&std::abs(rest[0].position.x)<1e-9);
+  // An established frame survives a normal weapon/prop attachment mutation.
+  weaponBank.ready=true;auto savedRoot=rest[0].position;count=23;
+  nodes[0].base.p[0]+=7;canonicalPose({},0,1,false);
+  assert(length(rest[0].position-savedRoot)<1e-9);
+  // Save-load rewind/re-enable invalidation must discard helper and anatomical
+  // calibration even when the same native node addresses are reused.
+  latest.session=17;received=99;lastTime=3;
+  invalidateCanonical();assert(restCount==0&&received==0&&latest.session==0&&lastTime<0&&resetPending);
+  for(unsigned i=0;i<count;i++){setPosition(bones[i].world,{0,1.15+i*.01,0});nodes[i].base=bones[i].world;}
+  assert(!canonicalReady(0,{},0,indices));assert(!canonicalReady(.06,{},0,indices));
+  assert(canonicalReady(.13,{},0,indices));canonicalPose({},0,1,false);
+  assert(std::abs(rest[0].position.y-1.15)<1e-6);
+  // Swapping a core node while warming restarts the window; no stale object is
+  // dereferenced merely to compare its identity.
+  invalidateCanonical();assert(!canonicalReady(0,{},0,indices));
+  auto old=nodes[indices[4]].node;nodes[indices[4]].node=&bones[0];
+  assert(!canonicalReady(.13,{},0,indices)&&canonicalStartup.samples==1);
+  nodes[indices[4]].node=old;
+  // EC presentation is a rigid loaded-root offset, not physical actor motion.
+  invalidateCanonical();weaponBank.ready=false;actorVisibleFirstPerson=true;actorIsPlayer=true;
+  Object scene{},foreign{};scene.world.rotation.m[0][0]=scene.world.rotation.m[1][1]=scene.world.rotation.m[2][2]=1;scene.world.scale=2;currentBoundRoot=&scene;bones[0].parent=&scene;
+  for(unsigned i=1;i<count;i++)bones[i].parent=&bones[0];
+  auto presented=[&](Vec3 physical,double yaw,unsigned sample){
+   const Quat heading{std::cos(yaw*.5),0,-std::sin(yaw*.5),0};const double angle=sample%2?.4:-.3;const Quat cameraTurn{std::cos(angle*.5),0,std::sin(angle*.5),0};const auto sceneQ=heading*cameraTurn;
+   scene.world.rotation=rotated(Transform{{{{1,0,0},{0,1,0},{0,0,1}}},{},1}.rotation,sceneQ);
+   const auto origin=physical+Vec3{sample%2?.4:-.5,.2,.3};setPosition(scene.world,origin);
+   for(unsigned i=0;i<count;i++){auto& world=bones[i].world;world.rotation=scene.world.rotation;world.scale=2;setPosition(world,origin+rotate(sceneQ,Vec3{i*.03,2.+i*.02,i*.01}));nodes[i].base=world;}
+  };
+  presented({10,0,4},.1,0);assert(!canonicalReady(0,{10,0,4},.1,indices));
+  presented({11,0,5},.5,1);assert(!canonicalReady(.06,{11,0,5},.5,indices));
+  presented({12,0,6},1.,2);assert(canonicalReady(.13,{12,0,6},1.,indices));assert(canonicalPose({12,0,6},1.,1,true));
+  assert(std::abs(rest[0].position.y-2)<1e-5&&std::abs(rest[1].position.y-2.02)<1e-5); // retain physical scale2
+  const Quat physicalHeading{std::cos(.5),0,-std::sin(.5),0};
+  for(unsigned i=0;i<count;i++)assert(length(position(bones[i].world)-(Vec3{12,0,6}+rotate(physicalHeading,Vec3{i*.03,2.+i*.02,i*.01})))<1e-5);
+  currentBoundRoot=&foreign;assert(!canonicalReady(.14,{12,0,6},1.,indices));const auto unchanged=bones[0].world;assert(!canonicalPose({12,0,6},1.,1,true)&&!memcmp(&unchanged,&bones[0].world,sizeof(Transform)));
+  currentBoundRoot=&scene;scene.world.scale=0;assert(!canonicalReady(.15,{12,0,6},1.,indices));scene.world.scale=2;
+  invalidateCanonical();presented({},0,0);assert(!canonicalReady(0,{},0,indices));presented({},0,1);assert(!canonicalReady(.06,{},0,indices));
+  // Genuine local anatomy motion and elapsed-time discontinuities still reset.
+  setPosition(nodes[0].base,position(nodes[0].base)+rotate(runtime::rotation(scene.world.rotation),Vec3{.1,0,0}));assert(!canonicalReady(.13,{},0,indices)&&canonicalStartup.samples==1);
+  presented({},0,2);assert(!canonicalReady(.5,{},0,indices)&&canonicalStartup.samples==1);
+  foreign.world=scene.world;currentBoundRoot=&foreign;bones[0].parent=&foreign;assert(!canonicalReady(.56,{},0,indices)&&canonicalStartup.samples==1);
+  actorVisibleFirstPerson=false;currentBoundRoot=nullptr;
+  puts("Startup calibration: fresh-time warmup, transitional pose rejection, attachment retention and same-address reload invalidation passed");return 0;
+ }
+
+ if(argc>1&&!strcmp(argv[1],"--surface")){
+  struct Room {bool wall=true,ceiling=true,hole=false;};Room room;
+  auto cast=+[](void* ctx,Vec3 a,Vec3 b,crawler_surface::Hit& out)->bool{
+   auto& room=*static_cast<Room*>(ctx);double closest=2;bool found=false;
+   auto plane=[&](double av,double bv,double level,Vec3 normal){
+    if(std::abs(bv-av)<1e-8)return;double t=(level-av)/(bv-av);
+    if(t<0||t>=1||t>=closest||dot(b-a,normal)>=0)return;
+    Vec3 p=a+(b-a)*t;if(room.hole&&p.y>1)return;
+    closest=t;out={p,normal};found=true;
+   };
+   plane(a.y,b.y,0,{0,1,0});
+   if(room.wall)plane(a.x,b.x,0,{1,0,0});
+   if(room.ceiling)plane(a.y,b.y,3,{0,-1,0});
+   return found;
+  };
+  crawler_surface::State state;state.cooldown=0;Vec3 actor{.7,.05,0},target{4,0,-4};
+  bool wall=false,ceiling=false,released=false;
+  for(int i=0;i<1000;i++){
+   bool prior=state.active;crawler_surface::step(state,&room,cast,actor,target,.02);
+   if(state.active){actor=state.destination;assert(finite(actor));wall|=std::abs(state.normal.y)<.35;ceiling|=state.normal.y<-.65;}
+   else if(prior){actor=state.destination;released=true;break;}
+  }
+  assert(wall&&ceiling&&released&&std::abs(actor.y-.06)<.001);
+  state={};state.cooldown=0;room.ceiling=false;room.hole=true;
+  actor={.7,.05,0};crawler_surface::step(state,&room,cast,actor,target,.02);assert(state.active);
+  for(int i=0;i<100&&state.active;i++)crawler_surface::step(state,&room,cast,state.destination,target,.02);
+  assert(!state.active&&finite(state.destination));
+  room={};room.wall=false;state={};state.cooldown=0;
+  for(int i=0;i<100;i++)crawler_surface::step(state,&room,cast,actor,target,.02);
+  assert(!state.active); // No levitation in open space.
+  room.wall=true;state.cooldown=0;crawler_surface::step(state,&room,cast,actor,target,.02);assert(state.active);
+  auto point=state.point;crawler_surface::step(state,&room,cast,actor,target,2);assert(length(state.point-point)==0);
+  puts("Surface traversal: wall acquisition, climb, ceiling transition, release, gaps, no surface and time discontinuity passed");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--crawler")){
+  struct TestNode: Object {unsigned pad{};Object** children{};unsigned short capacity{},size{};};
+  void* table[4]{};table[3]=reinterpret_cast<void*>(&chaseTestNode);
+  TestNode bones[17]{};Object* children[17][8]{};
+  const char* names[]={"Bip01","Bip01 Pelvis","Bip01 Spine","Bip01 Spine2","Bip01 Head",
+   "Bip01 R UpperArm","Bip01 R Forearm","Bip01 R Hand","Bip01 L UpperArm","Bip01 L Forearm","Bip01 L Hand",
+   "Bip01 R Thigh","Bip01 R Calf","Bip01 R Foot","Bip01 L Thigh","Bip01 L Calf","Bip01 L Foot"};
+  const int parents[]={-1,0,0,2,3,3,5,6,3,8,9,1,11,12,1,14,15};
+  Vec3 offsets[]={{0,0,0},{0,.95,0},{0,1.1,0},{0,1.35,0},{0,1.65,0},
+   {.23,1.4,0},{.27,1.1,0},{.28,.82,0},{-.23,1.4,0},{-.27,1.1,0},{-.28,.82,0},
+   {.12,.95,0},{.12,.52,0},{.12,.10,0},{-.12,.95,0},{-.12,.52,0},{-.12,.10,0}};
+  for(int i=0;i<17;i++){
+   auto& b=bones[i];b.name=names[i];b.vtable=table;b.children=children[i];b.local.scale=b.world.scale=1;
+   for(int j=0;j<3;j++)b.local.rotation.m[j][j]=b.world.rotation.m[j][j]=1;
+   if(parents[i]>=0){b.parent=&bones[parents[i]];children[parents[i]][bones[parents[i]].size++]=&b;}
+  }
+  alignas(4) unsigned char actor[0x40]{},base[0xE0]{};
+  *reinterpret_cast<unsigned char**>(actor+0x1C)=base;*reinterpret_cast<unsigned*>(base+0xC)=0x31000805;
+  *reinterpret_cast<const char**>(base+0xD4)="Diddy (crawler)";
+  binding::Owner owner{};owner.actor=actor;
+  assert(crawlerActor(owner));assert(nativeChaseActor(owner));
+  chaseRun={};crawl={};groundAvailable=false;
+  for(int f=0;f<1200;f++){
+   Vec3 origin{285.+f*.015,157,271};if(f>=600)origin.z+=20; // teleport must reset plants
+   *reinterpret_cast<float*>(actor+0x2C)=float(origin.x*70);*reinterpret_cast<float*>(actor+0x30)=float(-origin.z*70);*reinterpret_cast<float*>(actor+0x34)=float(origin.y*70);
+   chaseRunRestore(&bones[0],owner);
+   Transform before[17]{};
+   for(int i=0;i<17;i++){for(int j=0;j<3;j++)for(int k=0;k<3;k++)bones[i].world.rotation.m[j][k]=j==k?1.f:0.f;setPosition(bones[i].world,origin+offsets[i]);before[i]=bones[i].world;}
+   chaseCrawlApply(&bones[0],owner,10+f/60.);
+   assert(!memcmp(&bones[0].world,&before[0],sizeof(Transform)));
+   assert(std::abs(position(bones[1].world).y-origin.y-.52)<.016);
+   assert(position(bones[3].world).y-origin.y<.72);
+   for(int i=1;i<17;i++){
+    assert(valid(bones[i].world)&&bones[i].world.scale==1);
+    if(i!=1&&i!=2){double old=length(position(before[i])-position(before[parents[i]]));double current=length(position(bones[i].world)-position(bones[parents[i]].world));assert(std::abs(old-current)<.0002);}
+   }
+   // The sibling spine must move with the pelvis, preserving the waist gap.
+   assert(std::abs(length(position(bones[2].world)-position(bones[1].world))-.15)<.0002);
+   const Vec3 torso=position(bones[3].world)-position(bones[1].world);
+   assert(std::abs(torso.y)<.06 && torso.z<-.38);
+   if(f==0||f==600)for(int limb=0;limb<4;limb++){
+    const int endpoint=limb<2?7+limb*3:13+(limb-2)*3;
+    assert(length(position(bones[endpoint].world)-crawl.contacts[limb].point)<.002);
+   }
+   for(auto& c:crawl.contacts)assert(length(c.point-origin)<1.5);
+   chaseRunRestore(&bones[0],owner);
+   for(int i=0;i<17;i++)assert(!memcmp(&bones[i].world,&before[i],sizeof(Transform)));
+  }
+  // The same four-limb solve must stay finite and preserve bone lengths on vertical and inverted surfaces.
+  for(Vec3 normal:{Vec3{1,0,0},Vec3{0,-1,0}}){
+   Vec3 origin{285,157,271};
+   *reinterpret_cast<float*>(actor+0x2C)=float(origin.x*70);*reinterpret_cast<float*>(actor+0x30)=float(-origin.z*70);*reinterpret_cast<float*>(actor+0x34)=float(origin.y*70);
+   surface.state.active=true;surface.identity=actor;surface.state.normal=normal;surface.state.point=origin;surface.state.forward=normal.y<0?Vec3{0,0,-1}:Vec3{0,1,0};
+   for(int i=0;i<17;i++){for(int j=0;j<3;j++)for(int k=0;k<3;k++)bones[i].world.rotation.m[j][k]=j==k?1.f:0.f;setPosition(bones[i].world,origin+offsets[i]);}
+   chaseCrawlApply(&bones[0],owner,50);
+   const Vec3 hip=position(bones[1].world)-origin;
+   assert(std::abs(dot(hip,normal)-.52)<.016);
+   for(int i=1;i<17;i++)assert(valid(bones[i].world));
+   chaseRunRestore(&bones[0],owner);
+  }
+  surface={};
+  owner.lifeState=1;chaseCrawlApply(&bones[0],owner,40);assert(chaseRun.count==0);
+  puts("Crawler: 1200 frames, diagonal contacts, teleport reset, low torso, native lengths/root/scale, exact restore and death bypass passed");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--creepy-run")){
+  for(int i=0;i<1000;i++){
+   const double t=i*.013;
+   const auto l=chaseRunOffset("Bip01 L UpperArm",t,1);
+   const auto r=chaseRunOffset("Bip01 R UpperArm",t-chaseRunCycleSeconds*.5,1);
+   assert(std::abs(l.w-r.w)<1e-8&&std::abs(l.x-r.x)<1e-8&&std::abs(l.y+r.y)<1e-8&&std::abs(l.z+r.z)<1e-8);
+   const auto loop=chaseRunOffset("Bip01 L UpperArm",t+chaseRunCycleSeconds,1);
+   assert(std::abs(l.x-loop.x)<1e-8);
+  }
+  struct TestNode: Object {unsigned pad{};Object** children{};unsigned short capacity{},size{};};
+  static_assert(offsetof(TestNode,children)==0xA0);
+  void* table[4]{};table[3]=reinterpret_cast<void*>(&chaseTestNode);
+  TestNode root{},spine{},head{},leg{};
+  Object* rc[]={&spine,&leg};Object* sc[]={&head};
+  root.children=rc;root.size=2;spine.children=sc;spine.size=1;
+  root.name="Bip01";spine.name="Bip01 Spine";head.name="Bip01 Head";leg.name="Bip01 L Thigh";
+  spine.parent=&root;head.parent=&spine;leg.parent=&root;
+  for(auto n:{&root,&spine,&head,&leg}){
+   n->vtable=table;n->world.scale=n->local.scale=1;
+   for(int j=0;j<3;j++)n->world.rotation.m[j][j]=n->local.rotation.m[j][j]=1;
+   n->world.p[0]=20000;n->world.p[1]=-19000;n->world.p[2]=11000;
+  }
+  head.local.p[2]=40;head.world.p[2]+=40;
+  unsigned char actor[0x40]{};binding::Owner owner{};owner.actor=actor;
+  const Transform rootBefore=root.world,legBefore=leg.world,spineBefore=spine.world,headBefore=head.world;
+  const Transform headLocal=head.local;
+  chaseRun={};chaseRun.actor=actor;chaseRun.root=&root;
+  for(int frame=0;frame<1000;frame++){
+   chaseRun.weight=1;chaseRun.lastTime=GetTickCount64()*.001;
+   chaseRunApply(&root,owner);
+   assert(!memcmp(&root.world,&rootBefore,sizeof(Transform))&&!memcmp(&leg.world,&legBefore,sizeof(Transform)));
+   assert(!memcmp(&head.local,&headLocal,sizeof(Transform))&&head.world.scale==1);
+   assert(probe::validRotation(head.world.rotation)&&length(position(head.world)-position(root.world))<100);
+   assert(memcmp(&spine.world.rotation,&spineBefore.rotation,sizeof(probe::Matrix)));
+   chaseRunRestore(&root,owner);
+   assert(!memcmp(&head.world,&headBefore,sizeof(Transform))&&!memcmp(&spine.world,&spineBefore,sizeof(Transform)));
+  }
+  owner.lifeState=1;chaseRunApply(&root,owner);assert(chaseRun.count==0);
+  puts("Creepy run: 1000 frames preserve root, legs, local transforms, scale; restore exactly; bypass death");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--native-chase")){
+  alignas(4) unsigned char actor[0x20]{},base[0xE0]{};
+  *reinterpret_cast<unsigned char**>(actor+0x1C)=base;
+  *reinterpret_cast<unsigned*>(base+0xC)=0x31000800;
+  *reinterpret_cast<const char**>(base+0xD4)="Diddy (prototype)";
+  binding::Owner owner{};owner.actor=actor;
+  assert(nativeChaseActor(owner));
+  *reinterpret_cast<unsigned*>(base+0xC)=0x18000800;
+  assert(nativeChaseActor(owner));
+  owner.isPlayer=true;assert(!nativeChaseActor(owner));owner.isPlayer=false;
+  *reinterpret_cast<const char**>(base+0xD4)="Other NPC";assert(!nativeChaseActor(owner));
+  *reinterpret_cast<const char**>(base+0xD4)="Diddy (prototype)";
+  *reinterpret_cast<unsigned*>(base+0xC)=0x31000801;assert(!nativeChaseActor(owner));
+  puts("Native chase animation exclusion matches only the prototype across load orders");return 0;
+ }
+ if(argc>1&&!strcmp(argv[1],"--first-person-native-view")){
+  actorVisibleFirstPerson=false;nativeRifleSession=12;weaponSession=12;headAimWeight=1;
+  setVisibleFirstPerson(true);
+  assert(actorVisibleFirstPerson&&nativeRifleSession==12&&weaponSession==12&&headAimWeight==0);
+  // No node access: EC camera/head is left exactly as native evaluated it.
+  applyWeaponHead(nullptr,0,1);assert(headAimTime==-1&&headAimWeight==0);
+  nativeRifleSession=13;weaponSession=13;setVisibleFirstPerson(true);
+  assert(nativeRifleSession==13&&weaponSession==13); // don't reset each frame
+  setVisibleFirstPerson(false);assert(!actorVisibleFirstPerson&&nativeRifleSession==13&&weaponSession==13);
+  puts("EC camera switches preserve ongoing body-controller sessions while head-camera ownership resets");return 0;
+ }
  if(argc>1&&!strcmp(argv[1],"--landing-gate")){
   for(int hz:{30,60,120}){
    LandingGate gate;gate.update(0,1,0,true);
@@ -22,6 +743,12 @@ int main(int argc,char** argv){
    gate.update(.4,1,0,true);gate.update(.5,1,0,true);gate.update(.6,1,0,true);assert(gate.update(.7,1,0,true));
    gate={};gate.update(0,1,0,true);gate.update(.1,.9,2,false);assert(!gate.update(.2,.6,2,false));assert(gate.flight);assert(!gate.update(.3,.5,0,true));
   }
+  LandingGate drop;drop.update(0,1,0,true);drop.update(.02,1,2,true);
+  assert(!drop.update(.12,.65,2,true));assert(drop.flight);
+  assert(!drop.update(.14,.65,0,true));
+  LandingGate jitter;jitter.update(0,1,0,true);
+  assert(jitter.update(.02,.98,2,true));assert(jitter.update(.04,.96,0,true));
+  assert(!jitter.update(.05,1.01,1,true));assert(jitter.flight);
   assert(!landingOrFallClip(168));assert(landingOrFallClip(170));assert(!landingOrFallClip(173));
   puts("Supported downhill gaps retain gait; real jumps/falls retain landing at 30/60/120Hz");return 0;
  }
@@ -124,6 +851,18 @@ int main(int argc,char** argv){
    assert(std::abs(length(fpa::player_view::position(camera.world)-fpa::player_view::position(native))-.012)<1e-6);
   }
   fpa::player_view::before(&camera);fpa::player_view::Transform restored{};assert(fpa::player_view::nativeWorld(&camera,restored));assert(!memcmp(&restored,&camera.world,sizeof(restored)));
+  // F8/disabled animation must not reclaim EC's camera from its head pose.
+  fpa::player_view::externalHeadCamera=true;
+  fpa::player_view::enabled=false;
+  fpa::player_view::visibleBody=false;
+  assert(fpa::player_view::externalCameraOwnsView(true));
+  assert(!fpa::player_view::externalCameraOwnsView(false));
+  fpa::player_view::setPosition(camera.world,{8,9,10});
+  const auto externalWorld=camera.world;
+  fpa::player_view::previousCamera=&camera;
+  fpa::player_view::before(&camera);
+  assert(!memcmp(&externalWorld,&camera.world,sizeof(externalWorld)));
+  assert(fpa::player_view::previousCamera==nullptr);
   puts("36000 moving-parent camera frames: no accumulated roll, native locals untouched, disable restores view");return 0;
  }
  if(argc>1&&!strcmp(argv[1],"--classic-motion")){
@@ -178,6 +917,21 @@ int main(int argc,char** argv){
  }
  if(argc>1&&(!strcmp(argv[1],"--npc-pose-persistence")||!strcmp(argv[1],"--player-body-persistence"))){
   const bool playerBody=!strcmp(argv[1],"--player-body-persistence");
+  alignas(void*) unsigned char menuAnim[0x104]{},menuClip[0x48]{};
+  *reinterpret_cast<void**>(menuAnim+0xE0)=menuClip;
+  *reinterpret_cast<unsigned short*>(menuAnim+0x4C)=167;
+  assert(!pipboyActive(menuAnim)); // Cached, inactive menu clip must not block.
+  *reinterpret_cast<unsigned*>(menuClip+0x44)=1;
+  assert(pipboyActive(menuAnim));
+  *reinterpret_cast<unsigned short*>(menuAnim+0x4C)=178;
+  assert(pipboyActive(menuAnim));
+  *reinterpret_cast<unsigned short*>(menuAnim+0x4C)=3;
+  assert(!pipboyActive(menuAnim)&&!pipboyActive(nullptr));
+  unsigned char uiState[0x4BD]{};
+  assert(!pipboyTransitionActive(nullptr)&&!pipboyTransitionActive(uiState));
+  // Captured UI states while opening, menu-visible, and closing. These can
+  // occur before either animation graph exposes a Pip-Boy clip.
+  for(unsigned char state:{1,2,5}){uiState[0x4BC]=state;assert(pipboyTransitionActive(uiState));}
   Object root{},child{};void* vtable[4]{};vtable[3]=reinterpret_cast<void*>(&leaf);
   for(auto* object:{&root,&child}){object->vtable=vtable;object->world.scale=object->local.scale=1;for(int j=0;j<3;j++)object->world.rotation.m[j][j]=object->local.rotation.m[j][j]=1;}
   child.parent=&root;setPosition(root.world,{3,2,1});setPosition(child.local,{.4,.2,0});setPosition(child.world,{3.4,2.2,1});
@@ -191,6 +945,29 @@ int main(int argc,char** argv){
   assert(length(position(expected)-position(child.world))<1e-6);
   assert(std::abs(runtime::rotation(expected.rotation).w-runtime::rotation(child.world.rotation).w)<1e-6);
   unsigned visited=0;restoreTree(&child,0,visited);assert(!memcmp(&child.local,&originalLocal,sizeof(Transform)));
+  // Enhanced Camera hides/unhides by changing scale after our pose write.
+  // This must not block cleanup of our position/rotation or replay old scale.
+  child.local=originalLocal;child.world=nodes[0].base;
+  nodes[0]={&child,child.world,child.world,-1,child.local,child.local,false};
+  transform(0,Quat{std::cos(.3),0,std::sin(.3),0},{.1,.2,-.3});commitPose(playerBody);
+  child.local.scale=.001f;child.world.scale=.001f;
+  visited=0;restoreTree(&child,0,visited);
+  assert(child.local.scale==.001f&&child.world.scale==.001f);
+  assert(!memcmp(child.local.p,originalLocal.p,sizeof(child.local.p)));
+  assert(!memcmp(&child.local.rotation,&originalLocal.rotation,sizeof(child.local.rotation)));
+  // A hidden world transform must never be baked into a native local scale.
+  child.local=originalLocal;child.world=nodes[0].base;child.world.scale=.001f;
+  nodes[0]={&child,child.world,child.world,-1,child.local,child.local,false};
+  commitPose(playerBody);assert(child.local.scale==originalLocal.scale);
+  // Native edits to one component remain authoritative; restore only the
+  // components still equal to the values written by this adapter.
+  child.local=originalLocal;child.world=nodes[0].base;
+  nodes[0]={&child,child.world,child.world,-1,child.local,child.local,false};
+  transform(0,Quat{std::cos(.3),0,std::sin(.3),0},{.1,.2,-.3});commitPose(playerBody);
+  child.local.p[0]+=7;const float nativePosition=child.local.p[0];
+  visited=0;restoreTree(&child,0,visited);
+  assert(child.local.p[0]==nativePosition);
+  assert(!memcmp(&child.local.rotation,&originalLocal.rotation,sizeof(child.local.rotation)));
   puts("Body local publication survives later world evaluation and restores native controllers");return 0;
  }
  if(argc>1&&!strcmp(argv[1],"--actor-context")){
@@ -200,13 +977,13 @@ int main(int argc,char** argv){
   assert(a->saved_channel==INVALID_SOCKET&&a->saved_lastTime==-1);
   for(unsigned i=0;i<100;i++){
    a->exchange();assert(sequence==i);sequence++;session=11;count=17;
-   nativeRifleLanding.dip=-.02;weaponFrame.type=3;pendingMeleeHit={1,2,3};
+   nativeRifleLanding.dip=-.02;weaponFrame.type=3;pendingMeleeHit={1,2,3};actorVisibleFirstPerson=true;canonicalStartup.samples=7;
    worldContacts.feet[0]={};a->exchange();
-   assert(sequence==0&&count==0&&session==0&&nativeRifleLanding.dip==0);
+   assert(sequence==0&&count==0&&session==0&&nativeRifleLanding.dip==0&&!actorVisibleFirstPerson&&canonicalStartup.samples==0);
    b->exchange();assert(sequence==i*2);sequence+=2;session=22;count=31;
-   nativeRifleLanding.dip=-.08;weaponFrame.type=6;pendingMeleeHit={4,5,6};b->exchange();
-   a->exchange();assert(session==11&&count==17&&weaponFrame.type==3&&nativeRifleLanding.dip==-.02&&pendingMeleeHit.x==1);a->exchange();
-   b->exchange();assert(session==22&&count==31&&weaponFrame.type==6&&nativeRifleLanding.dip==-.08&&pendingMeleeHit.x==4);b->exchange();
+   nativeRifleLanding.dip=-.08;weaponFrame.type=6;pendingMeleeHit={4,5,6};canonicalStartup.samples=3;assert(!actorVisibleFirstPerson);b->exchange();
+   a->exchange();assert(session==11&&count==17&&weaponFrame.type==3&&nativeRifleLanding.dip==-.02&&pendingMeleeHit.x==1&&actorVisibleFirstPerson&&canonicalStartup.samples==7);a->exchange();
+   b->exchange();assert(session==22&&count==31&&weaponFrame.type==6&&nativeRifleLanding.dip==-.08&&pendingMeleeHit.x==4&&!actorVisibleFirstPerson&&canonicalStartup.samples==3);b->exchange();
   }
   Object gun{},attachment{},slide{};
   for(auto* object:{&gun,&attachment,&slide}){object->local.scale=object->world.scale=1;for(int i=0;i<3;i++)object->local.rotation.m[i][i]=object->world.rotation.m[i][i]=1;}
@@ -825,7 +1602,9 @@ int main(int argc,char** argv){
   assert(std::abs(length(position(head.world)-position(neck.world))-.08)<2e-6);
   assert(!memcmp(&root.world,&fixedRoot,sizeof(Transform)));
  }
- assert(headAimWeight>.99&&headAimPitch>.59);
+ assert(headAimWeight>.99&&std::abs(headAimPitch-weaponFrame.pitch)<.01);
+ const auto aimedFace=rotate(runtime::rotation(head.world.rotation),{0,0,-1});
+ assert(length(aimedFace-Vec3{0,std::sin(.6),-std::cos(.6)})<.01);
  weaponFrame={};headAimTime=-1;headAimWeight=0;headAimPitch=0;
  // Reparenting changes the holster socket offset even if Weapon keeps its
  // pointer. Cached world-rest coordinates must not pull it into the chest.

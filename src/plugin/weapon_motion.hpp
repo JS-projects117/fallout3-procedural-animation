@@ -15,6 +15,17 @@ inline bool gun(unsigned type){return type>=3&&type<=9;}
 // Sidearms (including energy pistols), melee and thrown weapons stay separate.
 inline bool nativeLongGun(unsigned type,unsigned reload){return (type>=5&&type<=9)||(type==3&&(reload==3||reload==6));}
 struct LongGunResponse {double weight,recoil;};
+// Accepted carry preset, reduced 10% from the 1.5x shotgun trial.
+inline double carrySwayScale(unsigned type,unsigned,Mode mode,unsigned){return gun(type)&&mode==Mode::relaxed?1.35:1.;}
+struct CarrySwayGain {
+ double value{1},time{-1};
+ double apply(double target,double now,bool reset=false){
+  const double dt=now-time;
+  if(reset||time<0||dt<0||dt>.15){value=1;time=now;return value;}
+  if(dt>0)value+=(target-value)*(1-std::exp(-dt/.12));
+  time=now;return value;
+ }
+};
 inline LongGunResponse longGunResponse(unsigned type,unsigned reload){
  if(type==3)return {.85,reload==3?1.20:.80};
  if(type==5)return {1.05,reload==3?1.20:1.10};

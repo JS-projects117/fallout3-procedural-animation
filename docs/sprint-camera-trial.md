@@ -39,3 +39,56 @@ For the next playtest, user Fallout.ini fNearDistance was reduced from 5 to 1 ga
 The user still reports held-weapon clipping with the smaller near plane. The player previously published only world transforms, whereas NPCs also publish matching parent-local transforms. With Enhanced Camera loaded and the visible-body adapter enabled, the player now uses the same local publication and guarded native-local restoration. This prevents a subsequent parent-local scene evaluation from rebuilding the body and weapon from a conflicting native pose. It also covers third/first-person transitions while the visible-body mode is enabled. Enhanced Camera remains the sole camera-position owner; offsets and visibility rules are unchanged.
 
 The new `--player-body-persistence` regression verifies world reconstruction from the published local pose and restoration before native evaluation. NPC persistence, camera feedback and actor isolation checks pass. These checks establish transform consistency, not final rendered weapon clearance: the exact cause of the user's clipping is still unconfirmed without a final-view capture. Current visibility logs are sampled at skeleton update, not final render.
+
+## Enhanced Camera pose ownership correction (2026-11-15)
+
+The temporary native first-person-arms fallback was rejected and reverted. Third-person arms remain enabled; no native weapon-viewmodel fallback is part of this correction. The original INI backup remains in `out/baselines/camera-native-arms-20261115/FOSE_EnhancedCamera.ini`.
+
+The custom adapter had a concrete ownership bug: `commitPose` copied the world transform into the local transform and recomputed local scale. Enhanced Camera can change world scale to hide a head or attachment, so publication could bake that external visibility scale into native local input. Restoration compared the entire transform; an external scale-only change prevented our position and rotation from being restored before the next native animation evaluation.
+
+The adapter now publishes only translation and orientation, leaving local scale untouched. Restoration compares translation and rotation independently, preserving external scale and independent native edits. It does not change culling flags. An explicit hard bypass for active PipBoy (167) and PipBoyChild (178) clips on either player animation graph also covers menu opening/closing before MenuMode, preventing that pose from entering the special-animation impact overlay.
+
+Player/NPC persistence regressions exercise later world reconstruction, EC hide/unhide scales, native edits to one component, inactive cached menu clips and both active Pip-Boy groups. This verifies transform ownership and menu classification, not final in-game rendering. The latest capture had normal weapon/Pip-Boy scales but mixed root culling at the skeleton-update stage; final visibility needs the next test.
+
+The subsequent 28684 capture also showed UI handoff states 1 and 5 while MenuMode was false. The adapter now yields for the complete nonzero Pip-Boy UI state at InterfaceManager+0x4BC, as used by the installed Enhanced Camera, before considering ordinary animation or impacts. Prior owned transforms are still restored before the native update. Enhanced Camera retains camera ownership even when F8 disables the animation adapter; the disabled `before` callback can no longer reconstruct a native camera over the external head-relative pose. Camera ownership and inactive/opening/open/closing UI regression cases cover these branches.
+
+
+## Downhill landing classification correction (2026-11-26)
+
+The landing gate previously counted cumulative actor height loss even while a
+nearby static support plane descended with the actor. A controller remaining in
+falling state on a continuous decline could exceed the 0.28 m fall threshold,
+latch flight and impose the 0.45 s landing recovery, interrupting walking.
+The earlier movement log includes `ground flight=1 controller=2 nearby=1` at
+PID 20400, tick 1058531; it does not record support height and therefore cannot
+by itself distinguish a real drop from this classifier defect.
+
+Both the native player landing guard and per-actor animation gate now receive
+measured support height. Consecutive terrain descent that follows actor descent
+is removed from accumulated fall distance. Missing support, a stationary floor,
+an abrupt plane change greater than 0.28 m, and explicit native jump state remain
+conservative. Reacquiring ground never clears already established flight. Side
+probes are evaluated at the actor-centred plane height. No native physics state,
+animation hook address, Chase pose or camera setting was changed by this fix.
+
+The reference https://github.com/momusdigital/f3_decomp at commit
+f5bac1b54fc8fde16294c1d6779f27407d0a117b was inspected locally. Its reconstructed
+0x00461690 routine confirms four PlayGroup arguments and immediate/queued paths;
+0x0045DB50 deactivates a selected sequence and clears its group bookkeeping.
+This supports retaining the existing native transition/completion handling;
+no decompilation source was copied into the plugin or distributable.
+
+New standalone downhill regressions pass at 30/60/120 Hz, including four seconds
+of continuous supported falling-state descent at 0.2, 1 and 2.5 m/s, real drops,
+short jumps, lost/reacquired support and abrupt ledges. Existing landing, crawler,
+creepy-run, native-chase exclusion, actor-context, player-body persistence and
+camera-feedback regressions pass. Built in isolated build/downhill-20261126.
+In-game visual confirmation on the user's particular decline remains pending;
+these tests establish classifier behavior, not a live visual acceptance result.
+
+The unsupported-air timer now counts consecutive missing support only. A one-frame
+ray miss after prolonged supported descent does not establish flight; the new
+regression also verifies walking resumes when the next support sample succeeds.
+
+### Downhill selector and startup calibration revision (2026-11-26)
+The previous terrain-relative patch did not eliminate repeated landing in the user's test. The revised adapter intercepts only the validated player animation-selector query before landing action/clip side effects, with a shared support probe. See docs/landing-selector.md. Startup calibration now waits for stable advancing frames; same-skeleton clock rewind and F8 re-enable invalidate stale calibration. Three landing and eight focused bridge regressions passed in an isolated build based on the installed source. Concurrent crawler development was preserved; the exact installed source and DLL rollback are archived in out/backups/landing-startup-20261126-021848. Live downhill and cold-load visual acceptance remain pending.

@@ -20,8 +20,11 @@ void init(Node& node,const char* name,Vec3 positionValue,Object* parent=nullptr)
     setPosition(node.object.world,positionValue);node.object.local=node.object.world;
 }
 void event(ActorRuntime& runtime,impact::Region region,std::uint64_t serial) {
+    hit_events::Event hit{};
+    hit.region=region;hit.directionWorld={0,0,-1};hit.strength=.7;
+    hit.serial=serial;hit.timestampMs=GetTickCount64();
     hit_events::queue[0]={reinterpret_cast<std::uintptr_t>(runtime.owner.actor),runtime.owner.formId,
-        {region,{0,0,-1},.7,serial,GetTickCount64()}};
+        hit};
 }
 void base(ActorRuntime& runtime) {
     for(unsigned j=0;j<runtime.count;++j)runtime.saved[j].object->world=runtime.saved[j].base;

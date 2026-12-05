@@ -7,19 +7,27 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdio>
+#include <share.h>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <type_traits>
 #include "actor_binding.hpp"
+#include "enhanced_camera_runtime.hpp"
 #include "rotation_bridge.hpp"
 #include "world_ground_query.hpp"
 #include "terrain_steps.hpp"
+#include "fpa/locomotion.hpp"
 #include "contact_lock.hpp"
 #include "foot_sole_samples.hpp"
 #include "weapon_overlay.hpp"
+#include "weapon_load.hpp"
+#include "weapon_support.hpp"
 #include "hit_response.hpp"
 #include "landing_gate.hpp"
+#include "native_idle.hpp"
+#include "landing_support.hpp"
+#include "chase_run_samples.hpp"
 #include "weapon_profiles.hpp"
 #include "weapon_loader.hpp"
 #include "weapon_launcher.hpp"
@@ -31,7 +39,10 @@
 #include "player_view_runtime.hpp"
 #endif
 using UInt32=std::uint32_t;
+using UInt16=std::uint16_t;
 #include "fose/PluginAPI.h"
+#include "fose/CommandTable.h"
+#include "crawler_surface.hpp"
 #include "fose_common/fose_version.h"
 namespace {
 using namespace fpa;
@@ -40,12 +51,16 @@ struct Object {void** vtable;unsigned refs;const char* name;char a[12];Object* p
 static_assert(sizeof(Object)==0x9C);
 struct UpdateData {float time;bool controllers,parallel;char pad[6];};
 using Pass=void(__thiscall*)(Object*,UpdateData*,unsigned);
-bool actorIsPlayer=true;unsigned actorFormId=0;unsigned nextSession=0;
+bool actorIsPlayer=true;bool actorVisibleFirstPerson=false;unsigned actorFormId=0;unsigned nextSession=0;
 Pass previous[3]{};std::atomic_flag busy=ATOMIC_FLAG_INIT;
 struct Saved {Object* node;Transform base,corrected;int parent;Transform baseLocal{},correctedLocal{};bool localWritten{};};
 Saved nodes[256]{};unsigned count=0;Object* lastSkeleton=nullptr;
 struct Rest {Object* node{};Vec3 position{};Quat rotation{};};
 Rest rest[256]{};unsigned restCount=0;
+struct CanonicalStartup {
+ Object* core[21]{};Object* frameRoot{};Vec3 rootOffset{};Quat rootRotation{};
+ double since{-1},time{-1};unsigned samples{};
+} canonicalStartup;
 weapon_motion::Bank weaponBank;
 weapon_motion::Bank rifleBank;
 weapon_motion::Bank revolverBank,sniperBank,heavyBank,energyRifleBank,heavyRightBank;
@@ -59,7 +74,7 @@ const weapon_motion::Bank& weaponMotionBank(unsigned type,unsigned reload){
  const auto& selected=weaponFamilyBank(type,reload);return selected.ready?selected:weaponBank;
 }
 struct WeaponFrame {
- void* form{};unsigned type{},reloadKind{},group{};bool drawn{},aiming{};double phase{},pitch{};
+ void* form{};unsigned type{},reloadKind{},group{},formId{};bool drawn{},aiming{};double phase{},pitch{};
  int loaded{-1};unsigned capacity{};bool lastShot{},emptyReload{true};
  weapon_motion::Mode mode{weapon_motion::Mode::none};
 };
@@ -96,6 +111,9 @@ struct Response {unsigned magic,session,sequence,flags;float time,yaw,points[21]
 static_assert(sizeof(Request)==48&&sizeof(Response)==276);
 Response latest{};unsigned session=0,sequence=0;ULONGLONG received=0,lastLog=0;
 float lastTime=-1;bool resetPending=true,enabled=true,lastF8=false,faulted=false;
+// Read-only render diagnostics publish only after a complete player pass,
+// including restoration when the adapter is disabled.
+std::atomic<unsigned long long> playerPoseDiagnosticState{0};
 wchar_t logPath[MAX_PATH]{};unsigned applied=0,stale=0;double maximumError=0;
 FILE* trace=nullptr;float traceTime=-1;
 bool groundAvailable=false;terrain::State terrainState{};float terrainTime=-1;unsigned terrainSession=0;ULONGLONG lastGroundedTick=0;
@@ -140,15 +158,82 @@ bool collect(Object* node,int parent,unsigned depth){
  return true;
 }
 ULONGLONG npcPoseTraceTick=0;unsigned previousNpcLocalMatches=0,previousNpcLocalCount=0;
+// This adapter owns translation and orientation, never render visibility scale.
+// Enhanced Camera can change scale between our publication and restoration;
+// a whole-transform comparison would then leave our pose in the native input.
+// Update only culling metadata after direct pose writes. The executable's
+// verified +BC virtual handles rigid/skinned/fixed-bound policy itself.
+Object* currentBoundRoot{};
+Vec3 currentBodyViewPosition{};double currentBodyViewYaw{};
+void nativeUpdateBound(Object* node){call<void>(node,0xBC);}
+#ifdef FPA_WEAPON_GAME_TRIAL
+void (*boundsUpdater)(Object*)=nativeUpdateBound;
+#else
+void (*boundsUpdater)(Object*)=nullptr;
+#endif
+void refreshBoundAncestors(Object* root){
+ if(!root||!currentBoundRoot||root==currentBoundRoot)return;
+ Object* chain[48]{};unsigned size=0;
+ for(auto parent=root->parent;parent&&size<48;parent=parent->parent){
+  for(unsigned i=0;i<size;i++)if(chain[i]==parent)return;
+  chain[size++]=parent;
+  if(parent==currentBoundRoot){for(unsigned i=0;i<size;i++)boundsUpdater(chain[i]);return;}
+ }
+ // Never propagate into a cell/world graph if the verified actor root isn't
+ // in this chain. No retained ancestor pointer is consulted on a later pass.
+}
+void refreshCollectedBounds(){
+ if(!boundsUpdater||!count)return;
+ for(unsigned i=count;i>0;i--)boundsUpdater(nodes[i-1].node);
+ refreshBoundAncestors(nodes[0].node);
+}
+bool gatherBoundNodes(Object* node,Object** current,unsigned& size,unsigned depth){
+ if(!node||depth>48||size>=256)return false;
+ for(unsigned i=0;i<size;i++)if(current[i]==node)return false;
+ current[size++]=node;
+ if(!call<Object*>(node,12))return true;
+ const auto n=read<unsigned short>(node,0xA6);auto children=read<Object**>(node,0xA0);
+ if(n>256||(!children&&n))return false;
+ for(unsigned i=0;i<n;i++)if(children[i]&&(children[i]->parent!=node||!gatherBoundNodes(children[i],current,size,depth+1)))return false;
+ return true;
+}
+void refreshCurrentBounds(Object* root){
+ if(!boundsUpdater||!root)return;
+ // Restoration walks the current graph; old attachments may already have
+ // disappeared, so never dereference the previous Saved[] list here.
+ Object* current[256]{};unsigned size=0;
+ if(!gatherBoundNodes(root,current,size,0))return;
+ for(unsigned i=size;i>0;i--)boundsUpdater(current[i-1]);
+ refreshBoundAncestors(root);
+}
+void restoreOwnedPose(Transform& live,const Transform& corrected,const Transform& base){
+ if(!memcmp(&live.rotation,&corrected.rotation,sizeof(live.rotation)))live.rotation=base.rotation;
+ if(!memcmp(live.p,corrected.p,sizeof(live.p)))memcpy(live.p,base.p,sizeof(live.p));
+}
 void restoreTree(Object* node,unsigned depth,unsigned& visited){
  if(!node||depth>48||++visited>256)return;
- for(unsigned i=0;i<count;i++)if(nodes[i].node==node){if(nodes[i].localWritten){previousNpcLocalCount++;if(!memcmp(&node->local,&nodes[i].correctedLocal,sizeof(Transform)))previousNpcLocalMatches++;}if(!memcmp(&node->world,&nodes[i].corrected,sizeof(Transform)))node->world=nodes[i].base;if(nodes[i].localWritten&&!memcmp(&node->local,&nodes[i].correctedLocal,sizeof(Transform)))node->local=nodes[i].baseLocal;break;}
+ for(unsigned i=0;i<count;i++)if(nodes[i].node==node){if(nodes[i].localWritten){previousNpcLocalCount++;if(!memcmp(&node->local,&nodes[i].correctedLocal,sizeof(Transform)))previousNpcLocalMatches++;}restoreOwnedPose(node->world,nodes[i].corrected,nodes[i].base);if(nodes[i].localWritten)restoreOwnedPose(node->local,nodes[i].correctedLocal,nodes[i].baseLocal);break;}
  if(!call<Object*>(node,12))return;
  auto children=read<Object**>(node,0xA0);auto size=read<unsigned short>(node,0xA6);
  if(size>256||(!children&&size))return;
  for(unsigned i=0;i<size;i++)if(children[i]&&children[i]->parent==node)restoreTree(children[i],depth+1,visited);
 }
-void restore(Object* node){if(node==lastSkeleton){unsigned visited=0;restoreTree(node,0,visited);}else{resetPending=true;lastTime=-1;latest={};restCount=0;weaponGrip={};weaponFilter={};gripStableSince=-1;}count=0;lastSkeleton=node;}
+enum class PoseSource : unsigned {unsafe,nativeAir,nativeWait,proceduralGround};
+struct AirSidearmCarry {
+ Object* root{};Object* arm[3]{};void* form{};unsigned session{};double time{-1};
+ weapon_motion::Arm relative{};bool valid{};
+};
+struct PoseTransition {
+ Object* root{};Object* bones[21]{};RotationInertia rotations[21]{};Vec3 previousPelvis{},pelvisVelocity{},previousTargetPelvis{};VecSpring pelvisOffset{};bool pelvisDerivativePending{};
+ Vec3 actorPosition{};double time{-1},elapsed{};PoseSource source{PoseSource::unsafe};bool initialized{};ULONGLONG logged{};
+ AirSidearmCarry sidearmCarry{};
+} poseTransition;
+PoseSource transitionSource=PoseSource::unsafe;double transitionTime=-1;bool transitionProtectUpper=false;bool transitionPlanted[2]{};bool transitionFinished=false;
+void invalidateCanonical(){
+ resetPending=true;lastTime=-1;latest={};received=0;restCount=0;canonicalStartup={};poseTransition={};
+ weaponGrip={};weaponFilter={};gripStableSince=-1;
+}
+void restore(Object* node){if(node==lastSkeleton){unsigned visited=0;restoreTree(node,0,visited);refreshCurrentBounds(node);}else invalidateCanonical();count=0;lastSkeleton=node;}
 int find(const char* name){for(unsigned i=0;i<count;i++)if(nodes[i].node->name&&!strcmp(nodes[i].node->name,name))return int(i);return -1;}
 bool descendant(unsigned index,int ancestor){for(int j=int(index);j>=0;j=nodes[j].parent)if(j==ancestor)return true;return false;}
 void transform(int index,Quat q,Vec3 translation={}){
@@ -162,14 +247,49 @@ void translateBodyToPelvis(int pelvisIndex,Vec3 target){
  transform(0,{},target-position(nodes[pelvisIndex].node->world));
 }
 void aim(int start,int end,Vec3 direction){if(start<0||end<0||length(direction)<.001)return;transform(start,swing(position(nodes[end].node->world)-position(nodes[start].node->world),direction));}
-void canonicalPose(Vec3 root,double yaw,int pelvisIndex,bool armed){
+// Calibration removes only the camera's rigid presentation frame. Distances
+// already include the actor's physical scale and must not be divided by it.
+bool canonicalCaptureFrame(Vec3 actorRoot,double yaw,Vec3& origin,Quat& inverseRotation,Object*& frameRoot){
+ if(!finite(actorRoot)||!std::isfinite(yaw))return false;
+ origin=actorRoot;inverseRotation=inverse(Quat{std::cos(yaw*.5),0,-std::sin(yaw*.5),0});frameRoot=nullptr;
+ if(!actorIsPlayer||!actorVisibleFirstPerson)return true;
+ if(!count||!nodes[0].node||!currentBoundRoot||currentBoundRoot==nodes[0].node||!valid(currentBoundRoot->world))return false;
+ bool owned=false;auto parent=nodes[0].node->parent;
+ for(unsigned depth=0;parent&&depth<32;depth++,parent=parent->parent)if(parent==currentBoundRoot){owned=true;break;}
+ if(!owned)return false;
+ origin=position(currentBoundRoot->world);inverseRotation=inverse(runtime::rotation(currentBoundRoot->world.rotation));frameRoot=currentBoundRoot;return true;
+}
+bool canonicalReady(double time,Vec3 actorRoot,double yaw,const int* indices){
+ Vec3 origin{};Quat frameInverse{};Object* frameRoot{};
+ if(!canonicalCaptureFrame(actorRoot,yaw,origin,frameInverse,frameRoot)){canonicalStartup={};return false;}
+ if(restCount)return true;
+ const Vec3 offset=rotate(frameInverse,position(nodes[0].base)-origin);
+ const Quat orientation=frameInverse*runtime::rotation(nodes[0].base.rotation);
+ bool restart=canonicalStartup.time<0||time<canonicalStartup.time||time-canonicalStartup.time>.15||canonicalStartup.frameRoot!=frameRoot;
+ for(unsigned i=0;i<21&&!restart;i++)restart=canonicalStartup.core[i]!=nodes[indices[i]].node;
+ if(!restart){
+  const Quat delta=orientation*inverse(canonicalStartup.rootRotation);
+  restart=length(offset-canonicalStartup.rootOffset)>.025||std::abs(delta.w)<std::cos(.035*.5);
+ }
+ if(restart){
+  canonicalStartup={};canonicalStartup.since=canonicalStartup.time=time;
+  canonicalStartup.rootOffset=offset;canonicalStartup.rootRotation=orientation;canonicalStartup.samples=1;canonicalStartup.frameRoot=frameRoot;
+  for(unsigned i=0;i<21;i++)canonicalStartup.core[i]=nodes[indices[i]].node;
+  return false;
+ }
+ // Repeated scene passes at the same animation time are not fresh native poses.
+ if(time>canonicalStartup.time){canonicalStartup.time=time;++canonicalStartup.samples;}
+ return canonicalStartup.samples>=3&&time-canonicalStartup.since>=.12;
+}
+bool canonicalPose(Vec3 root,double yaw,int pelvisIndex,bool armed){
+ Vec3 origin{};Quat frameInverse{};Object* frameRoot{};if(!canonicalCaptureFrame(root,yaw,origin,frameInverse,frameRoot))return false;
  const Quat heading{std::cos(yaw*.5),0,-std::sin(yaw*.5),0};
  bool rebuild=restCount!=count;
  for(unsigned i=0;i<count&&!rebuild;i++)rebuild=rest[i].node!=nodes[i].node;
  if(rebuild){
   Rest retained[256]{};
   for(unsigned i=0;i<count;i++){
-   retained[i]={nodes[i].node,rotate(inverse(heading),position(nodes[i].base)-root),inverse(heading)*runtime::rotation(nodes[i].base.rotation)};
+   retained[i]={nodes[i].node,rotate(frameInverse,position(nodes[i].base)-origin),frameInverse*runtime::rotation(nodes[i].base.rotation)};
    // Equipping a prop changes tree size. It must not recapture the walking
    // skeleton from the current native weapon animation.
    if(weaponBank.ready)for(unsigned j=0;j<restCount;j++)if(rest[j].node==nodes[i].node){retained[i]=rest[j];break;}
@@ -206,9 +326,21 @@ void canonicalPose(Vec3 root,double yaw,int pelvisIndex,bool armed){
    world.rotation=rotated(nodes[i].base.rotation,delta);
   }
  }
+ return true;
+}
+bool helperPoseFresh(ULONGLONG now,ULONGLONG sample){return sample&&now>=sample&&now-sample<=250;}
+bool canonicalPoseForResponse(Vec3 root,double yaw,int pelvisIndex,bool armed){
+ // After native actions/load, the next helper session has no pose yet. Do not
+ // expose the fixed calibration pose while waiting for its first response.
+ if(!received||latest.session!=session)return false;
+ return canonicalPose(root,yaw,pelvisIndex,armed);
 }
 double headAimPitch=0,headAimWeight=0,headAimTime=-1;unsigned headAimSession=0;double headTraceTime=-1,hitTraceTime=-1;
 void applyWeaponHead(const int* indices,double yaw,double time){
+ // Enhanced Camera follows this native head frame. Independently replacing
+ // its orientation with the third-person look target moves the camera away
+ // from the gun's authored shoulder/aim frame.
+ if(actorVisibleFirstPerson){headAimTime=-1;headAimWeight=0;return;}
  const bool looking=actorIsPlayer||(weapon_motion::gun(weaponFrame.type)&&(weaponFrame.mode==weapon_motion::Mode::aim||weaponFrame.mode==weapon_motion::Mode::fire));
  const double dt=headAimTime<0||headAimSession!=session||time<headAimTime?0:std::clamp(time-headAimTime,0.,.1);
  if(headAimSession!=session||time<headAimTime){headAimPitch=0;headAimWeight=0;}
@@ -311,13 +443,79 @@ void commitPose(bool preservePlayerLocals=preserveVisibleBodyLocals()){
   // Restore the native locals before the next controller evaluation.
   if((!actorIsPlayer||preservePlayerLocals)&&object.parent&&valid(object.parent->world)&&valid(object.world)){
    const auto& parent=object.parent->world;const auto inv=inverse(runtime::rotation(parent.rotation));
-   object.local=object.world;
    setPosition(object.local,rotate(inv,position(object.world)-position(parent))*(1./parent.scale));
-   object.local.rotation=rotated(object.world.rotation,inv);object.local.scale=object.world.scale/parent.scale;
+   object.local.rotation=rotated(object.world.rotation,inv);
    saved.localWritten=true;saved.correctedLocal=object.local;
   }
   saved.corrected=object.world;
  }
+ refreshCollectedBounds();
+}
+// Cross-controller rotation continuity lives in parent-local anatomical frames.
+// Physical actor motion and bone scales are untouched; a bounded visual pelvis
+// carry travels with the whole assembly. On ground,
+// restore the already-solved ankle contacts after blending the leg rotations.
+bool transitionLower(unsigned i){return (i>=5&&i<=8)||(i>=13&&i<=16);}
+void finishPoseTransition(){
+ transitionFinished=true;
+ if(transitionSource==PoseSource::unsafe||!enabled||faulted||!count||!std::isfinite(transitionTime)){poseTransition={};return;}
+ int index[21]{};Quat target[21]{};
+ for(unsigned i=0;i<21;i++){
+  index[i]=find(names[i]);if(index[i]<0){poseTransition={};return;}
+  auto bone=nodes[index[i]].node;if(!bone->parent||!valid(bone->world)||!valid(bone->parent->world)){poseTransition={};return;}
+  target[i]=inverse(runtime::rotation(bone->parent->world.rotation))*runtime::rotation(bone->world.rotation);
+ }
+ bool reset=!poseTransition.initialized||poseTransition.root!=nodes[0].node||transitionTime<poseTransition.time||transitionTime-poseTransition.time>.2||length(currentBodyViewPosition-poseTransition.actorPosition)>1.5;
+ for(unsigned i=0;i<21&&!reset;i++)reset=poseTransition.bones[i]!=nodes[index[i]].node;
+ const bool deferred=!reset&&transitionTime==poseTransition.time&&poseTransition.source!=transitionSource;
+ const bool changed=!reset&&!deferred&&poseTransition.source!=transitionSource;
+ Vec3 frameOrigin=currentBodyViewPosition;Quat frameInverse=inverse(Quat{std::cos(currentBodyViewYaw*.5),0,-std::sin(currentBodyViewYaw*.5),0});Object* frameRoot{};
+ if(transitionSource!=PoseSource::proceduralGround&&!canonicalCaptureFrame(currentBodyViewPosition,currentBodyViewYaw,frameOrigin,frameInverse,frameRoot)){poseTransition={};return;}
+ const auto frameRotation=inverse(frameInverse);const Vec3 targetPelvis=rotate(frameInverse,position(nodes[index[0]].node->world)-frameOrigin);
+ Quat previousActual[21]{};for(unsigned i=0;i<21;i++)previousActual[i]=poseTransition.rotations[i].output;
+ const double dt=reset?0:std::max(0.,transitionTime-poseTransition.time);
+ if(reset){poseTransition={};poseTransition.initialized=true;poseTransition.root=nodes[0].node;}
+ if(changed){
+  poseTransition.elapsed=0;
+  poseTransition.pelvisOffset={poseTransition.previousPelvis-targetPelvis,poseTransition.pelvisVelocity};poseTransition.pelvisDerivativePending=true;const auto n=length(poseTransition.pelvisOffset.value);if(n>.25)poseTransition.pelvisOffset.value=poseTransition.pelvisOffset.value*(.25/n);
+  const auto now=GetTickCount64();if(now-poseTransition.logged>=150){char message[192];sprintf_s(message,"Pose transition: source=%u -> %u upper_protected=%u",unsigned(poseTransition.source),unsigned(transitionSource),unsigned(transitionProtectUpper));log(message);poseTransition.logged=now;}
+ }else poseTransition.elapsed+=dt;
+
+ if(!changed&&!reset&&dt>0){if(poseTransition.pelvisDerivativePending){auto velocity=(targetPelvis-poseTransition.previousTargetPelvis)*(1/dt);const auto speed=length(velocity);if(speed>6)velocity=velocity*(6/speed);poseTransition.pelvisOffset.velocity=poseTransition.pelvisOffset.velocity-velocity;poseTransition.pelvisDerivativePending=false;}spring(poseTransition.pelvisOffset,{},24.,std::min(dt,.1));}
+ Vec3 contacts[2]{};Quat footRotation[2]{};
+ for(unsigned k=0;k<2;k++){const int foot=index[k?15:7];contacts[k]=position(nodes[foot].node->world);footRotation[k]=runtime::rotation(nodes[foot].node->world.rotation);}
+ Vec3 pelvisShift=rotate(frameRotation,deferred?poseTransition.previousPelvis-targetPelvis:poseTransition.pelvisOffset.value);
+ const auto shiftLength=length(pelvisShift);if(shiftLength>.25)pelvisShift=pelvisShift*(.25/shiftLength);
+ if(transitionSource==PoseSource::proceduralGround){
+  for(unsigned attempt=0;attempt<12;attempt++){bool reachable=true;for(unsigned k=0;k<2;k++)if(transitionPlanted[k]){const int start=k?13:5;const auto hip=position(nodes[index[start]].node->world),knee=position(nodes[index[start+1]].node->world),foot=position(nodes[index[start+2]].node->world);const double a=length(knee-hip),b=length(foot-knee),d=length(contacts[k]-hip-pelvisShift);reachable=reachable&&d<=a+b+.00001&&d>=std::abs(a-b);}if(reachable)break;pelvisShift=pelvisShift*.5;}
+ }
+ if(!reset&&length(pelvisShift)>1e-8)transform(0,{},pelvisShift);
+ for(unsigned i=0;i<21;i++){
+  auto& inertia=poseTransition.rotations[i];const bool protectedBone=i==0||(transitionProtectUpper&&!transitionLower(i));
+  Quat local=target[i];if(protectedBone)inertia={};
+  else if(reset)local=inertialize(inertia,target[i],false,0,true,.24);
+  else if(deferred)local=inertia.output;
+  else if(changed)local=inertialize(inertia,target[i],true,std::clamp(dt,1e-6,.1),false,.24);
+  else if(dt>0)local=inertialize(inertia,target[i],false,std::min(dt,.1),false,.24);
+  else local=evaluateInertia(inertia,target[i]);
+  if(!protectedBone){auto bone=nodes[index[i]].node;const auto parent=runtime::rotation(bone->parent->world.rotation);transform(index[i],parent*local*inverse(runtime::rotation(bone->world.rotation)));}
+ }
+ if(!reset){
+  if(transitionSource==PoseSource::proceduralGround){
+   for(unsigned k=0;k<2;k++)if(transitionPlanted[k]){
+    const int start=k?13:5;auto at=[&](int i){return position(nodes[index[i]].node->world);};
+    const auto hip=at(start),knee=at(start+1),ankle=at(start+2);
+    const auto solved=solveTwoBone({hip,contacts[k],knee,length(knee-hip),length(ankle-knee)});
+    if(solved.status!=SolveStatus::invalid){aim(index[start],index[start+1],solved.joint-hip);aim(index[start+1],index[start+2],solved.end-at(start+1));}
+    transform(index[start+2],footRotation[k]*inverse(runtime::rotation(nodes[index[start+2]].node->world.rotation)));
+   }
+  }
+ }
+ if(deferred)return;
+ for(unsigned i=0;i<21;i++){auto bone=nodes[index[i]].node;poseTransition.bones[i]=bone;auto& inertia=poseTransition.rotations[i];if(inertia.initialized){inertia.output=inverse(runtime::rotation(bone->parent->world.rotation))*runtime::rotation(bone->world.rotation);inertia.offset=rotationVector(inertia.output*inverse(target[i]));if(dt>0){inertia.angularVelocity=rotationVector(inertia.output*inverse(previousActual[i]))*(1/dt);const auto speed=length(inertia.angularVelocity);if(speed>20)inertia.angularVelocity=inertia.angularVelocity*(20/speed);}}}
+ const auto actualPelvis=rotate(frameInverse,position(nodes[index[0]].node->world)-frameOrigin);if(dt>0){poseTransition.pelvisVelocity=(actualPelvis-poseTransition.previousPelvis)*(1/dt);const auto speed=length(poseTransition.pelvisVelocity);if(speed>6)poseTransition.pelvisVelocity=poseTransition.pelvisVelocity*(6/speed);}
+ poseTransition.previousPelvis=actualPelvis;poseTransition.previousTargetPelvis=targetPelvis;
+ poseTransition.source=transitionSource;poseTransition.time=transitionTime;poseTransition.actorPosition=currentBodyViewPosition;
 }
 // Match both segment directions, not only the first axis. This removes native
 // upper-arm twist, aligns the elbow plane, and gives the shoulder real swing.
@@ -347,16 +545,11 @@ LandingGate landingGate{};
 const char* previousMode="startup";
 bool rejectAction(const char* reason){eligibilityReason=reason;return false;}
 void reportMode(const char* reason){if(strcmp(previousMode,reason)){log(reason);previousMode=reason;}}
-bool nearbyStepSupport(binding::Owner owner){
+bool nearbyStepSupport(binding::Owner owner,double& supportHeight){
  if(!groundAvailable)return false;
  const float x=read<float>(owner.actor,0x2C),y=read<float>(owner.actor,0x30),z=read<float>(owner.actor,0x34);
- const float offsets[3][2]={{0,0},{7,0},{-7,0}};
- for(const auto& offset:offsets){
-  float from[3]={x+offset[0],y+offset[1],z+7},to[3]={from[0],from[1],z-38.5f};
-  world_ground_query::Hit hit{};
-  if(world_ground_query::cast(owner.cell,from,to,hit)&&hit.normal[2]>.65f&&hit.point[2]<=z+7&&hit.point[2]>=z-38.5f)return true;
- }
- return false;
+ const auto support=nearbyLandingSupport(owner.cell,x,y,z);
+ supportHeight=support.height;return support.found;
 }
 bool swimming(void* actor){
  // FOSE Actor layout distinguishes inWater (0x140) from isSwimming (0x141).
@@ -369,6 +562,7 @@ WeaponFrame inspectWeapon(void* actor,void* proc,void* anim){
  if(!weaponBank.ready)return out;
  auto entry=call<void*>(proc,0x148);if(!entry)return out;
  out.form=read<void*>(entry,8);if(!out.form||read<unsigned char>(out.form,4)!=0x28)return {};
+ out.formId=read<unsigned>(out.form,0xC);
  out.type=read<unsigned char>(out.form,0xF4);if(!weapon_motion::gun(out.type)&&!weapon_motion::melee(out.type))return out;
  out.reloadKind=read<unsigned char>(out.form,0x103);
  out.drawn=call<bool>(proc,0x450);out.aiming=call<bool>(proc,0x400);
@@ -399,8 +593,30 @@ WeaponFrame inspectWeapon(void* actor,void* proc,void* anim){
  out.lastShot=memory.lastShot;out.emptyReload=memory.emptyReload;
  memory.mode=out.mode;memory.loaded=out.loaded;memory.phase=out.phase;return out;
 }
+bool pipboyActive(void* anim){
+ if(!anim)return false;
+ for(unsigned slot=0;slot<8;slot++){
+  auto clip=read<void*>(anim,0xE0+4*slot);if(!clip||!read<unsigned>(clip,0x44))continue;
+  const auto group=read<unsigned short>(anim,0x4C+2*slot)&255;
+  if(group==167||group==178)return true;
+ }
+ return false;
+}
+bool pipboyTransitionActive(void* interfaceManager){
+ // Enhanced Camera 1.4a uses the same UI state for its Pip-Boy visibility
+ // handoff. Nonzero includes opening/closing, not just the paused menu.
+ return interfaceManager&&read<unsigned char>(interfaceManager,0x4BC)!=0;
+}
+bool nativeAirPoseRoute(unsigned controller,bool unsupported,bool active,unsigned group,bool nativeHistory,bool landingWindow){
+ if(controller>2)return false;
+ if(unsupported)return true;
+ if(!active)return false;
+ if(group==168)return true; // queued authored jump before controller becomes airborne
+ return (nativeHistory||landingWindow)&&landingOrFallClip(group);
+}
 bool eligible(binding::Owner owner,float& time,bool& armed){
  auto actor=owner.actor,proc=owner.process;if(!proc||owner.lifeState)return rejectAction("native: no process or dead");
+ if(owner.isPlayer&&pipboyTransitionActive(*reinterpret_cast<void**>(0x1075B24)))return rejectAction("native: Pip-Boy UI handoff");
  bool visibleFirstBody=false;
 #ifdef FPA_WEAPON_GAME_TRIAL
  visibleFirstBody=player_view::bodyEnabled();
@@ -413,20 +629,33 @@ bool eligible(binding::Owner owner,float& time,bool& armed){
  auto cc=call<void*>(proc,0x288);if(!cc)return rejectAction("native: missing ground controller");
  const unsigned controller=read<unsigned>(cc,0x270);
  actorGrounded=controller==0;
- const bool nearSupport=controller==0||nearbyStepSupport(owner);
- const bool supportedTransition=landingGate.update(GetTickCount64()*.001,read<float>(actor,0x34)/70.,controller,nearSupport);
+ double supportHeight=std::numeric_limits<double>::quiet_NaN();
+ const bool nearSupport=controller==0||nearbyStepSupport(owner,supportHeight);
+ const bool supportedTransition=landingGate.update(GetTickCount64()*.001,read<float>(actor,0x34)/70.,controller,nearSupport,supportHeight);
  actorGrounded=controller==0||supportedTransition;
  const bool unsupportedAir=controller>2||controller==1||landingGate.flight||(controller!=0&&!supportedTransition);
  if(controller==0)lastGroundedTick=GetTickCount64();
  if(owner.isPlayer){auto mover=read<void*>(actor,0x184);if(!mover||read<unsigned>(mover,0)!=0xE1EE04||(read<unsigned>(mover,0x94)&0x400))return rejectAction("native: crouch or unsupported mover");}
  auto anim=call<void*>(proc,109*4);if(!anim)return rejectAction("native: missing animation data");
+ // Opening/closing the Pip-Boy can precede MenuMode. It must not enter the
+ // special-animation impact overlay, which would republish the menu arm pose.
+ if(pipboyActive(anim)||(owner.isPlayer&&pipboyActive(read<void*>(actor,0x5EC))))return rejectAction("native: Pip-Boy transition");
  auto moveClip=read<void*>(anim,0xE4);
  const bool directional=moveClip&&read<unsigned>(moveClip,0x44)&&weapon_motion::directionalMove(read<unsigned short>(anim,0x4E)&255);
- // An active scripted idle remains authoritative. A queued idle is not playing
- // and must not disable an NPC that is currently walking.
- if(read<void*>(anim,0x124)||(read<void*>(anim,0x128)&&(owner.isPlayer||!directional)))return rejectAction("native: scripted action");
+ // Verified native idle channels; +128 is replay history, never pending idle.
+ const auto idle=native_idle::read(anim);
+ if(native_idle::blocking(idle)){
+  if(!owner.isPlayer&&strcmp(previousMode,"native: scripted action")){
+   unsigned active=0;unsigned groups[8]{};
+   for(unsigned slot=0;slot<8;slot++){auto clip=read<void*>(anim,0xE0+slot*4);if(clip&&read<unsigned>(clip,0x44)){active|=1u<<slot;groups[slot]=read<unsigned short>(anim,0x4C+slot*2)&255;}}
+   char message[320];sprintf_s(message,"NPC native action entry: controller=%u supported=%u flight=%u active_slots=%02X groups=%u/%u/%u/%u/%u/%u/%u/%u pendingIdle=%u",controller,unsigned(supportedTransition),unsigned(landingGate.flight),active,groups[0],groups[1],groups[2],groups[3],groups[4],groups[5],groups[6],groups[7],unsigned(idle.pending!=0));log(message);
+  }
+  return rejectAction("native: scripted action");
+ }
  weaponFrame=inspectWeapon(actor,proc,anim);
- nativeRifleAirborne=unsupportedAir&&controller<=2&&weaponFrame.form&&(weapon_motion::gun(weaponFrame.type)||weapon_motion::melee(weaponFrame.type));
+ auto primary=read<void*>(anim,0xE4);unsigned primaryGroup=read<unsigned short>(anim,0x4E)&255;
+ if(!primary||!read<unsigned>(primary,0x44)){primary=read<void*>(anim,0xE0);primaryGroup=read<unsigned short>(anim,0x4C)&255;}
+ nativeRifleAirborne=nativeAirPoseRoute(controller,unsupportedAir,primary&&read<unsigned>(primary,0x44),primaryGroup,poseTransition.source==PoseSource::nativeAir,GetTickCount64()*.001<landingGate.landingUntil);
  if(unsupportedAir&&!nativeRifleAirborne)return rejectAction("native: airborne without nearby step support");
  if(!weaponFrame.form||!weapon_motion::gun(weaponFrame.type))weaponMemory={};
  // WEAP handGrip is byte 0x101 (the SDK's repeated 0x100 comments are stale).
@@ -436,7 +665,7 @@ bool eligible(binding::Owner owner,float& time,bool& armed){
   auto clip=read<void*>(anim,0xE0+4*slot);if(!clip||!read<unsigned>(clip,0x44))continue;
   const auto group=read<unsigned short>(anim,0x4C+slot*2)&255;
   if(weapon_motion::residualNpcIdle(!owner.isPlayer,directional,slot,group))continue;
-  if(supportedTransition&&landingOrFallClip(group))continue;
+  if((supportedTransition||nativeRifleAirborne)&&(landingOrFallClip(group)||group==168))continue;
   const bool nativeMeleeAction=weapon_motion::melee(weaponFrame.type)&&(weapon_motion::supportedAction(group)||(group>=139&&group<=141));
   if(const auto reason=nativeMeleeAction?nullptr:weapon_motion::rejectedLayer(slot,group,weaponFrame.type,configuredGrip,weaponBank.ready)){
    // Include the exact blocker so an unrelated passive layer cannot silently
@@ -450,7 +679,7 @@ bool eligible(binding::Owner owner,float& time,bool& armed){
   }
  }
  time=read<float>(anim,0xD0);armed=call<bool>(proc,0x450)||call<bool>(proc,0x400);
- eligibilityReason=read<unsigned char>(actor,0x140)?"procedural: wading locomotion":controller==0?"procedural: normal locomotion":"procedural: supported step transition";
+ eligibilityReason=nativeRifleAirborne?"native: jump or landing continuity":read<unsigned char>(actor,0x140)?"procedural: wading locomotion":controller==0?"procedural: normal locomotion":"procedural: supported step transition";
  return std::isfinite(time);
 }
 terrain::Ground sampleGround(void* cell,Vec3 ankle,Vec3 toe,Vec3 root,int side){
@@ -657,7 +886,12 @@ void observeLoaderContact(const int* indices,const weapon_motion::Input& input){
 // Long guns: the engine supplies each weapon's authored upper-body pose and
 // attachment choreography. HOLD still owns pelvis and both legs.
 bool nativeLongGun(){return weaponFrame.form&&weapon_motion::nativeLongGun(weaponFrame.type,weaponFrame.reloadKind);}
-weapon_motion::Dynamics nativeRifleDynamics{};weapon_motion::NativeRifleWeight nativeRifleWeight{};weapon_motion::NativeRifleRecoil nativeRifleRecoil{};weapon_motion::NativeRifleSway nativeRifleSway{};unsigned nativeRifleSession=0;void* nativeLongGunForm=nullptr;unsigned nativeLongGunType=0,nativeLongGunReload=0;
+// Ground and airborne passes share weapon-family ownership. View mode is not
+// an input: EC changes the camera, not the controller for the displayed body.
+bool nativeGunBodyController(bool airborne){return nativeLongGun()&&(airborne||weaponFrame.drawn||weaponFrame.mode!=weapon_motion::Mode::none);}
+
+weapon_motion::CarrySwayGain nativeCarrySwayGain{};
+weapon_motion::Dynamics nativeRifleDynamics{};weapon_motion::HeldWeaponLoad nativeRifleWeight{};weapon_motion::NativeRifleRecoil nativeRifleRecoil{};weapon_motion::NativeRifleSway nativeRifleSway{};unsigned nativeRifleSession=0;void* nativeLongGunForm=nullptr;unsigned nativeLongGunType=0,nativeLongGunReload=0;
 weapon_motion::NativeRifleLanding nativeRifleLanding{};
 weapon_motion::MeleeWeight meleeWeight{};Vec3 pendingMeleeHit{};void* meleeForm=nullptr;
 void applyWalkingMeleeGrip(const int* indices){
@@ -695,10 +929,104 @@ void applyMeleeWeight(const int* indices,double yaw,double time,bool reset=false
  }
  static FILE* trace=nullptr;static double traceTime=-1;
  if(actorIsPlayer&&logPath[0]&&(time<traceTime||time-traceTime>=.032)){
-  if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"melee-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,type,mode,impacts,pitch,yaw,roll,shift_x,shift_y,shift_z,landing_dip\n",trace);}}
-  if(trace){fprintf(trace,"%.6f,%u,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",time,weaponFrame.type,unsigned(weaponFrame.mode),meleeWeight.impacts,meleeWeight.angles.x,meleeWeight.angles.y,meleeWeight.angles.z,response.offset.x,response.offset.y,response.offset.z,nativeRifleLanding.dip);fflush(trace);}traceTime=time;
+  if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"melee-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,type,mode,impacts,pitch,yaw,roll,shift_x,shift_y,shift_z,landing_dip,group,phase,aiming\n",trace);}}
+  if(trace){fprintf(trace,"%.6f,%u,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%.6f,%u\n",time,weaponFrame.type,unsigned(weaponFrame.mode),meleeWeight.impacts,meleeWeight.angles.x,meleeWeight.angles.y,meleeWeight.angles.z,response.offset.x,response.offset.y,response.offset.z,nativeRifleLanding.dip,weaponFrame.group,weaponFrame.phase,unsigned(weaponFrame.aiming));fflush(trace);}traceTime=time;
  }
 }
+// Historical camera-reference experiments are retained only by the review
+// harness. Production body holding never reads hidden first-person poses.
+#if defined(FPA_WEAPON_REVIEW) && !defined(FPA_WEAPON_GAME_TRIAL)
+struct WeaponViewReference {Transform camera{},weapon{};void* root{};void* form{};ULONGLONG tick{};bool valid{};};
+WeaponViewReference weaponViewReference{};
+#endif
+// Refreshed from the verified owner at the start of each serialized body pass.
+Object* currentBodyViewRoot{};
+
+#if defined(FPA_WEAPON_REVIEW) && !defined(FPA_WEAPON_GAME_TRIAL)
+Object* viewNode(Object* node,const char* name,unsigned depth,unsigned& visited){
+ if(!node||depth>48||++visited>256)return nullptr;
+ if(node->name&&!strcmp(node->name,name))return node;
+ if(!call<Object*>(node,12))return nullptr;
+ const auto size=read<unsigned short>(node,0xA6);auto children=read<Object**>(node,0xA0);
+ if(size>256||(!children&&size))return nullptr;
+ for(unsigned i=0;i<size;i++)if(children[i]&&children[i]->parent==node)if(auto found=viewNode(children[i],name,depth+1,visited))return found;
+ return nullptr;
+}
+bool viewRelativeFrame(Object* node,Object* root,Transform& result){
+ Object* chain[64]{};unsigned size=0;
+ for(auto p=node;p!=root;p=p->parent){if(!p||size==64||!valid(p->local))return false;chain[size++]=p;}
+ Vec3 p{};Quat q{};double scale=1;
+ while(size){const auto& local=chain[--size]->local;p=p+rotate(q,position(local))*scale;q=q*runtime::rotation(local.rotation);scale*=local.scale;}
+ result={};result.scale=float(scale);result.rotation.m[0][0]=result.rotation.m[1][1]=result.rotation.m[2][2]=1;
+ result.rotation=rotated(result.rotation,q);setPosition(result,p);return valid(result);
+}
+bool makeWeaponViewReference(Object* root,Object* camera,Object* weapon,void* form,ULONGLONG tick,WeaponViewReference& result){
+ result={};Transform cameraFrame{},weaponFrame{};
+ if(!root||!camera||!weapon||!form||!viewRelativeFrame(camera,root,cameraFrame)||!viewRelativeFrame(weapon,root,weaponFrame))return false;
+ if(cameraFrame.scale<.1f||weaponFrame.scale<.1f)return false;
+ result={cameraFrame,weaponFrame,root,form,tick,true};return true;
+}
+// Both references are camera PARENT nodes (+X right,+Y up,-Z forward).
+// The actual NiCamera child has an extra fixed local basis; do not apply it
+// to only one side of this parent-node-to-parent-node mapping.
+bool mapBodyWeaponView(const Transform& camera,const Transform& weapon,const WeaponViewReference& reference,weapon_motion::Targets& target){
+ if(!reference.valid||!valid(camera)||!valid(weapon)||!valid(reference.camera)||!valid(reference.weapon))return false;
+ if(camera.scale<.1f||weapon.scale<.1f||reference.camera.scale<.1f||reference.weapon.scale<.1f)return false;
+ const Quat view=runtime::rotation(camera.rotation)*inverse(runtime::rotation(reference.camera.rotation));
+ const Vec3 viewOffset=position(reference.weapon)-position(reference.camera);
+ // Reject detached/uninitialized snapshots and remote scene roots.
+ if(length(viewOffset)>1.5||length(viewOffset)<.03)return false;
+ const Vec3 destination=position(camera)+rotate(view,viewOffset);
+ if(length(destination-position(weapon))>1.2)return false;
+ const Quat delta=view*runtime::rotation(reference.weapon.rotation)*inverse(runtime::rotation(weapon.rotation));
+ for(unsigned side=0;side<2;side++){
+  target.hand[side]=destination+rotate(delta,target.hand[side]-position(weapon));
+  target.pole[side]=destination+rotate(delta,target.pole[side]-position(weapon));
+  target.wrist[side]=delta*target.wrist[side];
+ }
+ return true;
+}
+#endif // Historical pose-reference helpers exist only in the review harness.
+bool latestBodyCamera(fpa::enhanced_camera::CameraFrame& frame){
+#ifdef FPA_WEAPON_GAME_TRIAL
+ return fpa::enhanced_camera::latestView(frame);
+#else
+ return false;
+#endif
+}
+bool (*bodyCameraProvider)(fpa::enhanced_camera::CameraFrame&)=latestBodyCamera;
+bool bodyViewCamera(Transform& camera){
+ fpa::enhanced_camera::CameraFrame frame{};
+ if(!currentBodyViewRoot||!bodyCameraProvider(frame)||!frame.valid||frame.bodyRoot!=currentBodyViewRoot)return false;
+ const auto now=GetTickCount64();
+ if(now<frame.tick||now-frame.tick>100||!valid(currentBodyViewRoot->world)||!finite(frame.position)||!finite(frame.bodyPosition)||frame.bodyScale<.1||frame.scale<.1)return false;
+ if(!finite(currentBodyViewPosition)||!finite(frame.actorPosition)||!std::isfinite(currentBodyViewYaw)||!std::isfinite(frame.actorYaw))return false;
+ // EC temporarily displaces the rendered Scene Root. That is not gameplay
+ // movement and must not be added a second time to the captured camera.
+ const double turn=currentBodyViewYaw-frame.actorYaw;
+ const Quat delta{std::cos(turn*.5),0,-std::sin(turn*.5),0};
+ camera={};camera.scale=float(frame.scale);
+ camera.rotation.m[0][0]=camera.rotation.m[1][1]=camera.rotation.m[2][2]=1;
+ camera.rotation=rotated(camera.rotation,delta*frame.rotation);
+ setPosition(camera,currentBodyViewPosition+rotate(delta,frame.position-frame.actorPosition));
+ return valid(camera);
+}
+#if defined(FPA_WEAPON_REVIEW) && !defined(FPA_WEAPON_GAME_TRIAL)
+bool alignBodyWeaponView(weapon_motion::Targets& target){
+ if(!actorVisibleFirstPerson)return false;
+ // Query the provider even before the first reference exists: it retries
+ // installing after plugin load order settles, then publishes both snapshots.
+ Transform camera{};if(!bodyViewCamera(camera))return false;
+ if(!weaponViewReference.valid||weaponViewReference.form!=weaponFrame.form)return false;
+ const auto now=GetTickCount64();if(now<weaponViewReference.tick||now-weaponViewReference.tick>100)return false;
+#ifdef FPA_WEAPON_GAME_TRIAL
+ auto player=*reinterpret_cast<void**>(0x107A104);
+ if(!player||read<void*>(player,0x5F0)!=weaponViewReference.root)return false;
+#endif
+ const int weapon=find("Weapon");
+ return weapon>=0&&mapBodyWeaponView(camera,nodes[weapon].node->world,weaponViewReference,target);
+}
+#endif
 void applyNativeRifle(const int* indices,double yaw,double time,bool reset=false){
  using namespace weapon_motion;
  // Compact SMGs/shotguns share the two-hand reach constraint, despite WEAP type 3.
@@ -711,30 +1039,35 @@ void applyNativeRifle(const int* indices,double yaw,double time,bool reset=false
   arm.wrist=runtime::rotation(nodes[indices[j+2]].node->world.rotation);
   target.hand[side]=arm.hand;target.pole[side]=arm.elbow;target.wrist[side]=arm.wrist;
  }
+ const bool freeSupport=weaponFrame.type==3&&length(target.hand[0]-target.hand[1])>.32;
+ // Body-native hands are the baseline in every view. Hidden first-person
+ // animation and camera placement never become arm or gun pose targets.
  const auto native=target;
- const bool freeSupport=weaponFrame.type==3&&length(native.hand[0]-native.hand[1])>.32;
- const bool resetWeight=reset||nativeRifleSession!=session||nativeLongGunForm!=weaponFrame.form||nativeLongGunType!=weaponFrame.type||nativeLongGunReload!=weaponFrame.reloadKind;
+ const bool resetLoad=reset||nativeLongGunForm!=weaponFrame.form||nativeLongGunType!=weaponFrame.type||nativeLongGunReload!=weaponFrame.reloadKind;
+ const bool resetWeight=resetLoad||nativeRifleSession!=session;
  nativeLongGunForm=weaponFrame.form;nativeLongGunType=weaponFrame.type;nativeLongGunReload=weaponFrame.reloadKind;
- const auto response=longGunResponse(weaponFrame.type,weaponFrame.reloadKind);
+ auto response=longGunResponse(weaponFrame.type,weaponFrame.reloadKind);
+ if(in.mode==Mode::relaxed)response.weight=longGunResponse(9,0).weight;
  Input inertia=in;if(inertia.mode==Mode::fire)inertia.mode=Mode::aim;
  nativeRifleDynamics.apply(target,inertia,resetWeight);
- const Vec3 weight=nativeRifleWeight.apply(position(nodes[indices[0]].node->world),in.heading,in.mode,time,resetWeight)*response.weight;
- const double sway=nativeRifleSway.apply(position(nodes[indices[0]].node->world),position(nodes[indices[7]].node->world),position(nodes[indices[15]].node->world),in.heading,in.mode,time,resetWeight);
+ const Vec3 weight=nativeRifleWeight.apply(currentBodyViewPosition,in.heading,in.mode,time,resetLoad,.032,weaponFrame.type,weaponFrame.pitch,actorGrounded,weaponFrame.type==3,3);
+ const double sway=nativeRifleSway.apply(position(nodes[indices[0]].node->world),position(nodes[indices[7]].node->world),position(nodes[indices[15]].node->world),in.heading,in.mode,time,resetWeight)*nativeCarrySwayGain.apply(carrySwayScale(weaponFrame.type,weaponFrame.reloadKind,in.mode,weaponFrame.formId),time,resetWeight);
  const Vec3 recoil=nativeRifleRecoil.apply(in.mode,in.phase,time,resetWeight,weaponFrame.loaded)*response.recoil;
  nativeRifleSession=session;
  const bool supported=in.mode==Mode::relaxed||in.mode==Mode::aim||in.mode==Mode::fire;
  if(!supported)return; // Native reload, jam and attachment events stay exact.
  // Keep added motion small: native recoil is already present. Translate both
  // grips together, preserving the original gun/wrist rotation and grip span.
- const Vec3 offset=(target.hand[1]-native.hand[1])*.18+weight+rotate(in.heading,{sway+recoil.y*.7,recoil.x*.12+(nativeRifleSway.dip+nativeRifleLanding.dip)*response.weight,recoil.z});
+ Vec3 offset=(target.hand[1]-native.hand[1])*.18+weight+rotate(in.heading,{sway+recoil.y*.7,recoil.x*.12+(nativeRifleSway.dip+nativeRifleLanding.dip)*response.weight,recoil.z});
  target=native;
- const double pitch=nativeRifleWeight.pitch*response.weight;
+ const double pitch=nativeRifleWeight.pitch;
  const double muzzlePitch=pitch+recoil.x;
  // Roll is rotation about the gun's forward axis, separate from sideways
  // translation/yaw. Foot loading and turn lag bank the entire two-hand frame;
  // each shot adds its own spring-driven roll and a small upward lift.
- const double sideYaw=recoil.y-sway*.8+nativeRifleSway.turn;
- const double roll=std::clamp(sway*2.8+nativeRifleSway.turn*.35+nativeRifleRecoil.roll*response.recoil,-.15,.15);
+ const double sideYaw=recoil.y-sway*.8+nativeRifleSway.turn*.35+nativeRifleWeight.yaw;
+ const double rawRoll=sway*2.8+nativeRifleSway.turn*.20+nativeRifleRecoil.roll*response.recoil+nativeRifleWeight.roll;
+ const double roll=std::clamp(rawRoll,-.15,.15);
  const Quat rock=in.heading*Quat{std::cos(sideYaw*.5),0,std::sin(sideYaw*.5),0}*Quat{std::cos(muzzlePitch*.5),std::sin(muzzlePitch*.5),0,0}*inverse(in.heading);
  // Use the two-hand grip line for roll, including when the rifle points down.
  // Rotating around the actor's forward axis instead swings a lowered stock.
@@ -777,17 +1110,24 @@ void applyNativeRifle(const int* indices,double yaw,double time,bool reset=false
   aimChain(indices[j],indices[j+1],indices[j+2],solution.joint-arm.shoulder,solution.end-solution.joint);
   carryHand(indices[j+2],target.wrist[side]);
  }
+ static FILE* viewTrace=nullptr;static double viewTraceTime=-1;
+ if(actorVisibleFirstPerson&&logPath[0]&&(time<viewTraceTime||time-viewTraceTime>=.1)){
+  if(!viewTrace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"body-weapon-view-%lu.csv",GetCurrentProcessId());_wfopen_s(&viewTrace,path,L"w");if(viewTrace)fputs("time,mode,camera_valid,camera_x,camera_y,camera_z,weapon_x,weapon_y,weapon_z\n",viewTrace);}}
+  Transform camera{};const int gun=find("Weapon");
+  const bool cameraValid=bodyViewCamera(camera);
+  if(viewTrace&&gun>=0){const Vec3 c=cameraValid?position(camera):Vec3{},w=position(nodes[gun].node->world);fprintf(viewTrace,"%.6f,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",time,unsigned(in.mode),unsigned(cameraValid),c.x,c.y,c.z,w.x,w.y,w.z);fflush(viewTrace);}viewTraceTime=time;
+ }
  static FILE* weightTrace=nullptr;static double lastWeightTrace=-1;
  if(actorIsPlayer&&logPath[0]&&(time<lastWeightTrace||time-lastWeightTrace>=.032)){
   if(!weightTrace){
    wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');
    if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"native-longgun-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&weightTrace,path,L"w");
-    if(weightTrace)fputs("time,mode,phase,loaded,shots,weight_x,weight_y,weight_z,recoil_pitch,recoil_yaw,recoil_push,applied_x,applied_y,applied_z,body_vertical_speed,session,explicit_reset,step_dip,roll,sway,turn,stock_shift_x,stock_shift_y,stock_shift_z,recoil_response,fall_distance,impact_speed,landing_dip,landings,grounded,type,reload\n",weightTrace);}
+    if(weightTrace)fputs("time,mode,phase,loaded,shots,weight_x,weight_y,weight_z,recoil_pitch,recoil_yaw,recoil_push,applied_x,applied_y,applied_z,body_vertical_speed,session,explicit_reset,step_dip,roll,sway,turn,stock_shift_x,stock_shift_y,stock_shift_z,recoil_response,fall_distance,impact_speed,landing_dip,landings,grounded,type,reload,load_pitch,load_yaw,load_roll\n",weightTrace);}
   }
   if(weightTrace){const Vec3 actual=position(nodes[indices[20]].node->world)-native.hand[1];
    fprintf(weightTrace,"%.6f,%u,%.6f,%d,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f",time,unsigned(in.mode),in.phase,weaponFrame.loaded,nativeRifleRecoil.shots,weight.x,weight.y,weight.z,recoil.x,recoil.y,recoil.z,actual.x,actual.y,actual.z,nativeRifleWeight.velocity.y);
    fprintf(weightTrace,",%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f",session,unsigned(resetWeight),nativeRifleSway.dip,roll,sway,nativeRifleSway.turn,stockShift.x,stockShift.y,stockShift.z,nativeRifleRecoil.response);
-   fprintf(weightTrace,",%.6f,%.6f,%.6f,%u,%u,%u,%u\n",nativeRifleLanding.airborne?nativeRifleLanding.distance:nativeRifleLanding.lastDistance,nativeRifleLanding.airborne?nativeRifleLanding.peakSpeed:nativeRifleLanding.lastImpact,nativeRifleLanding.dip,nativeRifleLanding.landings,unsigned(actorGrounded),weaponFrame.type,weaponFrame.reloadKind);fflush(weightTrace);}
+   fprintf(weightTrace,",%.6f,%.6f,%.6f,%u,%u,%u,%u,%.6f,%.6f,%.6f\n",nativeRifleLanding.airborne?nativeRifleLanding.distance:nativeRifleLanding.lastDistance,nativeRifleLanding.airborne?nativeRifleLanding.peakSpeed:nativeRifleLanding.lastImpact,nativeRifleLanding.dip,nativeRifleLanding.landings,unsigned(actorGrounded),weaponFrame.type,weaponFrame.reloadKind,nativeRifleWeight.pitch,nativeRifleWeight.yaw,nativeRifleWeight.roll);fflush(weightTrace);}
   lastWeightTrace=time;
  }
 }
@@ -840,22 +1180,25 @@ void settleNativeRifleAttachment(double time){
  const Vec3 wanted=position(root)+rotate(basis,result.position);const Quat wantedRotation=basis*result.rotation;
  transform(weapon,wantedRotation*inverse(rotationBefore),wanted-positionBefore);
 }
-weapon_motion::NativeRifleWeight pistolWeight{};
+weapon_motion::HeldWeaponLoad pistolWeight{};
+void* pistolLoadForm=nullptr;
+weapon_motion::CarrySwayGain pistolCarrySwayGain{};
 weapon_motion::NativeRifleSway pistolSway{};
 weapon_motion::NativeRifleRecoil pistolRecoil{};
 void applyPistolResponse(weapon_motion::Targets& target,const weapon_motion::Input& in,const int* indices,bool reset){
  using namespace weapon_motion;
  const auto hip=position(nodes[indices[0]].node->world);
- const auto weight=pistolWeight.apply(hip,in.heading,in.mode,in.time,reset,0);
- const double sway=pistolSway.apply(hip,position(nodes[indices[7]].node->world),position(nodes[indices[15]].node->world),in.heading,in.mode,in.time,reset);
+ const bool resetLoad=pistolLoadForm!=weaponFrame.form;pistolLoadForm=weaponFrame.form;
+ const auto weight=pistolWeight.apply(currentBodyViewPosition,in.heading,in.mode,in.time,resetLoad,0,weaponFrame.type,weaponFrame.pitch,actorGrounded,false,3);
+ const double sway=pistolSway.apply(hip,position(nodes[indices[7]].node->world),position(nodes[indices[15]].node->world),in.heading,in.mode,in.time,reset)*pistolCarrySwayGain.apply(carrySwayScale(weaponFrame.type,weaponFrame.reloadKind,in.mode,weaponFrame.formId),in.time,reset||resetLoad);
  const auto recoil=pistolRecoil.apply(in.mode,in.phase,in.time,reset,in.loaded);
  if(in.mode!=Mode::relaxed&&in.mode!=Mode::aim&&in.mode!=Mode::fire)return;
  const bool carry=in.mode==Mode::relaxed;
- const double pitch=pistolWeight.pitch*.55+recoil.x*1.15;
- const double yaw=recoil.y+pistolSway.turn*.7-sway*.6;
- const double roll=std::clamp(sway*2.0+pistolRecoil.roll*2.4,-.18,.18);
+ const double pitch=pistolWeight.pitch+recoil.x*1.15;
+ const double yaw=recoil.y+pistolSway.turn*.25-sway*.6+pistolWeight.yaw;
+ const double roll=std::clamp(sway*2.0+pistolRecoil.roll*2.4+pistolWeight.roll,-.18,.18);
  const Quat rotation=in.heading*Quat{std::cos(yaw*.5),0,std::sin(yaw*.5),0}*Quat{std::cos(pitch*.5),std::sin(pitch*.5),0,0}*Quat{std::cos(roll*.5),0,0,std::sin(roll*.5)}*inverse(in.heading);
- const Vec3 shift=weight*.55+rotate(in.heading,{sway*.55+recoil.y*.25,pistolSway.dip*.65+nativeRifleLanding.dip*.7+recoil.x*.06,recoil.z*.7});
+ const Vec3 shift=weight+rotate(in.heading,{sway*.55+recoil.y*.25,pistolSway.dip*.65+nativeRifleLanding.dip*.7+recoil.x*.06,recoil.z*.7});
  const Vec3 pivot=target.hand[1];
  for(unsigned side=carry?1:0;side<2;side++){
   target.hand[side]=pivot+rotate(rotation,target.hand[side]-pivot)+shift;
@@ -864,8 +1207,58 @@ void applyPistolResponse(weapon_motion::Targets& target,const weapon_motion::Inp
  }
  static FILE* trace=nullptr;static double traceTime=-1;
  if(actorIsPlayer&&logPath[0]&&(in.time<traceTime||in.time-traceTime>=.032)){
-  if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"pistol-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,mode,loaded,shots,step_dip,roll,sway,landing_dip,fall_distance,impact_speed,landings,grounded\n",trace);}}
-  if(trace){fprintf(trace,"%.6f,%u,%d,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u\n",in.time,unsigned(in.mode),in.loaded,pistolRecoil.shots,pistolSway.dip*.65,roll,sway*.55,nativeRifleLanding.dip*.7,nativeRifleLanding.lastDistance,nativeRifleLanding.lastImpact,nativeRifleLanding.landings,unsigned(actorGrounded));fflush(trace);}traceTime=in.time;
+  if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"pistol-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,mode,loaded,shots,step_dip,roll,sway,landing_dip,fall_distance,impact_speed,landings,grounded,load_pitch,load_yaw,load_roll,load_x,load_y,load_z\n",trace);}}
+  if(trace){fprintf(trace,"%.6f,%u,%d,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",in.time,unsigned(in.mode),in.loaded,pistolRecoil.shots,pistolSway.dip*.65,roll,sway*.55,nativeRifleLanding.dip*.7,nativeRifleLanding.lastDistance,nativeRifleLanding.lastImpact,nativeRifleLanding.landings,unsigned(actorGrounded),pistolWeight.pitch,pistolWeight.yaw,pistolWeight.roll,weight.x,weight.y,weight.z);fflush(trace);}traceTime=in.time;
+ }
+}
+// Shoulder motion changes the arm base, not the gun target. Solve back to
+// the saved wrists so the existing weapon layer remains the sole gun response.
+weapon_support::State shoulderSupport{};void* shoulderSupportForm=nullptr;Object* shoulderSupportRoot=nullptr;
+unsigned shoulderSupportShots=0;int shoulderSupportAmmo=-1;
+void applyShoulderSupportPose(const int* indices,Quat heading,const weapon_support::Output& load){
+ for(unsigned side=0;side<2;side++){
+  const int c=indices[side?17:9],a=indices[side?18:10],b=indices[side?19:11],h=indices[side?20:12];
+  const Vec3 pivot=position(nodes[c].node->world),shoulder=position(nodes[a].node->world),elbow=position(nodes[b].node->world),hand=position(nodes[h].node->world);
+  const Quat wrist=runtime::rotation(nodes[h].node->world.rotation);
+  const double upper=length(elbow-shoulder),lower=length(hand-elbow),drop=side?load.rightShoulderDrop:load.leftShoulderDrop;
+  if(upper<.01||lower<.01)continue;
+  // Keep this response in the shoulder branches. Rotating the spine would
+  // move EC's head/camera even if its orientation were counter-rotated.
+  const double bank=(side?-drop:drop)+load.spineRoll*.35;
+  double fraction=1.;Quat q{};bool reachable=false;
+  for(unsigned attempt=0;attempt<7;attempt++){
+   const double pitch=load.spinePitch*fraction,roll=bank*fraction;
+   q=heading*Quat{std::cos(pitch*.5),std::sin(pitch*.5),0,0}*Quat{std::cos(roll*.5),0,0,std::sin(roll*.5)}*inverse(heading);
+   const Vec3 proposed=pivot+rotate(q,shoulder-pivot);
+   const double distance=length(hand-proposed);
+   if(distance<(upper+lower)*.995&&distance>std::abs(upper-lower)+.001){reachable=true;break;}
+   fraction*=.5;
+  }
+  if(!reachable)continue;
+  transform(c,q);
+  const Vec3 moved=position(nodes[a].node->world);
+  const auto solution=solveTwoBone({moved,hand,elbow,upper,lower});
+  if(solution.status==SolveStatus::invalid){transform(c,inverse(q));continue;}
+  aim(a,b,solution.joint-moved);aim(b,h,solution.end-position(nodes[b].node->world));
+  transform(h,wrist*inverse(runtime::rotation(nodes[h].node->world.rotation)),hand-position(nodes[h].node->world));
+ }
+}
+void applyWeaponSupport(const int* indices,double yaw,double time){
+ weapon_support::Input in{};in.bodyPosition=currentBodyViewPosition;in.heading={std::cos(yaw*.5),0,-std::sin(yaw*.5),0};in.time=time;
+ in.weaponType=weaponFrame.type;in.compact=weaponFrame.type==3&&weapon_motion::nativeLongGun(weaponFrame.type,weaponFrame.reloadKind);
+ in.aiming=weaponFrame.aiming;in.grounded=actorGrounded;
+ in.eligible=weapon_motion::gun(weaponFrame.type)&&weaponFrame.drawn&&(weaponFrame.mode==weapon_motion::Mode::relaxed||weaponFrame.mode==weapon_motion::Mode::aim||weaponFrame.mode==weapon_motion::Mode::fire);
+ auto root=count?nodes[0].node:nullptr;in.reset=shoulderSupportForm!=weaponFrame.form||shoulderSupportRoot!=root;
+ if(in.reset||!in.eligible){shoulderSupportShots=0;shoulderSupportAmmo=-1;}
+ const bool firing=weaponFrame.mode==weapon_motion::Mode::fire||weaponFrame.mode==weapon_motion::Mode::aim;
+ if(in.eligible&&firing&&weaponFrame.loaded>=0&&shoulderSupportAmmo>=0&&weaponFrame.loaded<shoulderSupportAmmo)shoulderSupportShots+=unsigned(std::min(4,shoulderSupportAmmo-weaponFrame.loaded));
+ shoulderSupportAmmo=weaponFrame.loaded;shoulderSupportForm=weaponFrame.form;shoulderSupportRoot=root;in.shotCount=shoulderSupportShots;
+ in.feet={position(nodes[indices[7]].node->world),position(nodes[indices[15]].node->world)};in.feetValid=true;
+ const auto output=weapon_support::update(shoulderSupport,in);if(output.active)applyShoulderSupportPose(indices,in.heading,output);
+ static FILE* trace=nullptr;static double traced=-1;
+ if(actorIsPlayer&&logPath[0]&&(time<traced||time-traced>=.05)){
+  if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"weapon-support-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,type,aiming,speed,left_drop,right_drop,fore_aft,roll,shots\n",trace);}}
+  if(trace){fprintf(trace,"%.6f,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%u\n",time,in.weaponType,unsigned(in.aiming),output.measuredSpeed,output.leftShoulderDrop,output.rightShoulderDrop,output.spinePitch,output.spineRoll,shoulderSupportShots);fflush(trace);}traced=time;
  }
 }
 // Native controllers write local transforms. World transforms may still contain
@@ -894,6 +1287,72 @@ void rebuildLocalChildren(int root){
   object.world.scale=parent.scale*object.local.scale;
  }
 }
+weapon_motion::Arm proceduralWalkingArm(const int* indices,int start){
+ weapon_motion::Arm arm{};
+ arm.shoulder=position(nodes[indices[start]].node->world);
+ arm.elbow=position(nodes[indices[start+1]].node->world);
+ arm.hand=position(nodes[indices[start+2]].node->world);
+ // The complete hand frame already followed canonicalization and arm IK.
+ // Rebuilding it from the live native wrist mixes two different reference
+ // poses and reintroduces native aim/idle wrist twists into relaxed carry.
+ arm.wrist=runtime::rotation(nodes[indices[start+2]].node->world.rotation);
+ return arm;
+}
+void preserveAirSidearmCarry(weapon_motion::Input& input,const int* indices){
+ auto& carry=poseTransition.sidearmCarry;
+ const bool relaxed=weapon_motion::sidearm(input.type)&&!nativeGunBodyController(true)&&input.mode==weapon_motion::Mode::relaxed;
+ if(!relaxed){carry={};return;}
+ auto& arm=input.walk[1];
+ if(!nativeRifleAirborne&&transitionSource==PoseSource::proceduralGround){
+  carry={};carry.root=count?nodes[0].node:nullptr;carry.form=weaponFrame.form;carry.session=session;carry.time=input.time;carry.valid=true;
+  for(unsigned i=0;i<3;i++)carry.arm[i]=nodes[indices[18+i]].node;
+  carry.relative.elbow=rotate(inverse(input.heading),arm.elbow-arm.shoulder);
+  carry.relative.hand=rotate(inverse(input.heading),arm.hand-arm.shoulder);
+  carry.relative.wrist=inverse(input.heading)*arm.wrist;return;
+ }
+ if(!nativeRifleAirborne)return;
+ bool match=carry.valid&&count&&carry.root==nodes[0].node&&carry.form==weaponFrame.form&&carry.session==session&&input.time>=carry.time;
+ for(unsigned i=0;i<3&&match;i++)match=carry.arm[i]==nodes[indices[18+i]].node;
+ // A scaled/replaced limb must not inherit a previous actor's reach.
+ match=match&&std::abs(length(carry.relative.elbow)-length(arm.elbow-arm.shoulder))<.005
+  &&std::abs(length(carry.relative.hand-carry.relative.elbow)-length(arm.hand-arm.elbow))<.005;
+ if(!match){carry={};return;}
+ // Store the pre-weight grounded arm, not the previous weighted output:
+ // freefall/recoil remain dynamic without accumulating the correction.
+ arm.elbow=arm.shoulder+rotate(input.heading,carry.relative.elbow);
+ arm.hand=arm.shoulder+rotate(input.heading,carry.relative.hand);
+ arm.wrist=input.heading*carry.relative.wrist;
+}
+Vec3 locomotionTorsoAnatomy(Vec3 captured,unsigned flags){
+ // 100STYLE supplies neutral-relative torso/neck directions. A captured
+ // gun-ready crouch is animation, not anatomical curvature; multiplying it
+ // into every source frame leaves a permanent hunch after holstering/switching.
+ // Keep segment length; legacy CMU/native armed routes keep their own basis.
+ return flags&128u?Vec3{0,length(captured),0}:captured;
+}
+bool neutralMeleeTorso(bool walking,bool nativeUpper,unsigned flags){return walking&&!nativeUpper&&(flags&128u)&&(flags&32u);}
+Vec3 neutralMeleeShoulder(Vec3 captured,double side){
+ // Keep the measured clavicle length and vertical slope, not the transverse
+ // offset of whichever weapon happened to be held during calibration.
+ return {side*std::sqrt(captured.x*captured.x+captured.z*captured.z),captured.y,0};
+}
+void alignMeleeChest(const int* indices,const Vec3* desired){
+ const auto point=[&](int i){return position(nodes[indices[i]].node->world);};
+ // Establish a geometric chest frame before the individual source segment
+ // solves. Those later solves retain noncollinear spine/neck articulation.
+ Vec3 up=desired[3]-desired[1],currentUp=point(3)-point(1);
+ if(length(up)<.001||length(currentUp)<.001)return;up=up*(1/length(up));
+ const Quat tilt=swing(currentUp,up);
+ Vec3 from=rotate(tilt,point(17)-point(9)),to=desired[17]-desired[9];
+ from=from-up*dot(from,up);to=to-up*dot(to,up);
+ if(length(from)<.001||length(to)<.001)return;
+ const Vec3 cross{from.y*to.z-from.z*to.y,from.z*to.x-from.x*to.z,from.x*to.y-from.y*to.x};
+ const double angle=std::atan2(dot(up,cross),dot(from,to)),s=std::sin(angle*.5);
+ const Quat head=runtime::rotation(nodes[indices[4]].node->world.rotation);
+ transform(indices[1],Quat{std::cos(angle*.5),up.x*s,up.y*s,up.z*s}*tilt);
+ // Head orientation already has its independent source/camera ownership.
+ transform(indices[4],head*inverse(runtime::rotation(nodes[indices[4]].node->world.rotation)));
+}
 void applyWeapon(const int* indices,double yaw,double time){
  using namespace weapon_motion;
  // Preserve the actual 10mm slide's gun-local animation. Whole-gun recoil
@@ -906,10 +1365,9 @@ void applyWeapon(const int* indices,double yaw,double time){
  input.reloadKind=weaponFrame.reloadKind;input.bodyClearance=true;
  input.bodyCenter=(position(nodes[indices[1]].node->world)+position(nodes[indices[3]].node->world))*.5;
  for(unsigned s=0;s<2;s++){
-  const int start=s?18:10;auto& arm=input.walk[s];
-  arm.shoulder=position(nodes[indices[start]].node->world);arm.elbow=position(nodes[indices[start+1]].node->world);arm.hand=position(nodes[indices[start+2]].node->world);
-  arm.wrist=runtime::rotation(nodes[indices[start+1]].node->world.rotation)*inverse(runtime::rotation(nodes[indices[start+1]].base.rotation))*runtime::rotation(nodes[indices[start+2]].base.rotation);
+  input.walk[s]=proceduralWalkingArm(indices,s?18:10);
  }
+ preserveAirSidearmCarry(input,indices);
  const bool freeArms=input.mode==Mode::none||(input.mode==Mode::relaxed&&sidearm(input.type));
  const bool settled=weaponFilter.settled(time,input.mode);
  const auto handling=weapon_motion::profile(input.type,weaponFrame.reloadKind);
@@ -1160,10 +1618,27 @@ void traceNpcPose(float time,Vec3 root,float yaw,bool parentComplete=false){
  }
  fputs("]}\n",output);fflush(output);
 }
+void setVisibleFirstPerson(bool visible){
+ if(actorVisibleFirstPerson!=visible){
+  // Body weapon controllers are view-independent. Preserve their ongoing
+  // hold/recoil/filter state; only camera-owned head aiming changes authority.
+  headAimTime=-1;headAimWeight=0;
+ }
+ actorVisibleFirstPerson=visible;
+}
 void after(Object* node,binding::Owner owner){
+ transitionSource=PoseSource::unsafe;transitionTime=-1;transitionFinished=false;transitionPlanted[0]=transitionPlanted[1]=false;
+ currentBodyViewRoot=static_cast<Object*>(owner.loadedRoot);currentBoundRoot=currentBodyViewRoot;
+ bool visibleFirstPerson=false;
+#ifdef FPA_WEAPON_GAME_TRIAL
+ // EC temporarily sets 5A8 while updating the body. Its own view-selection
+ // code (1.4a RVAs 2A26/3197) reads the stable requested-camera byte at 5AA.
+ visibleFirstPerson=owner.isPlayer&&player_view::bodyEnabled()&&!read<unsigned char>(owner.actor,0x5AA);
+#endif
+ setVisibleFirstPerson(visibleFirstPerson);
  DWORD foreground=0;GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
  const bool key=foreground==GetCurrentProcessId()&&(GetAsyncKeyState(VK_F8)&0x8000);
- if(owner.isPlayer&&key&&!lastF8){enabled=!enabled;resetPending=true;log(enabled?"F8 enabled":"F8 disabled");}if(owner.isPlayer)lastF8=key;
+ if(owner.isPlayer&&key&&!lastF8){enabled=!enabled;resetPending=true;if(enabled)invalidateCanonical();log(enabled?"F8 enabled":"F8 disabled");}if(owner.isPlayer)lastF8=key;
 #ifdef FPA_WEAPON_GAME_TRIAL
  if(owner.isPlayer){movement::setEnabled(enabled&&!faulted);player_view::setEnabled(enabled&&!faulted);}
 #endif
@@ -1180,7 +1655,6 @@ void after(Object* node,binding::Owner owner){
   weaponFrame=inspectWeapon(owner.actor,owner.process,animation);
   nativeRifleAirborne=false;
  }
- reportMode(eligibilityReason);
  if(!collect(node,-1,0)){count=0;resetPending=true;return;}
  int indices[21];for(unsigned i=0;i<21;i++){indices[i]=find(names[i]);if(indices[i]<0){count=0;resetPending=true;return;}}
  // The live attachment is also evidence of a drawn gun. Some process states
@@ -1191,6 +1665,15 @@ void after(Object* node,binding::Owner owner){
  for(int i:{5,13})if(nodes[indices[i+1]].parent!=indices[i]||nodes[indices[i+2]].parent!=indices[i+1]){resetPending=true;return;}
  Vec3 root{read<float>(owner.actor,0x2C)/70.,read<float>(owner.actor,0x34)/70.,-read<float>(owner.actor,0x30)/70.};
  float yaw=read<float>(owner.actor,0x28);if(!finite(root)||!std::isfinite(yaw))return;
+ currentBodyViewPosition=root;currentBodyViewYaw=yaw;
+ // A same-address skeleton can survive loading another save. A new helper
+ // session alone does not invalidate the anatomical frame captured from it.
+ if(lastTime>=0&&time<lastTime)invalidateCanonical();
+ if(locomotionEligible){transitionSource=nativeRifleAirborne?PoseSource::nativeAir:PoseSource::nativeWait;transitionTime=time;transitionProtectUpper=armed||weaponFrame.drawn||actorVisibleFirstPerson;}
+ if(locomotionEligible&&!nativeRifleAirborne&&!canonicalReady(time,root,yaw,indices)){
+  reportMode("native: settling initial skeleton calibration");finishPoseTransition();commitPose();return;
+ }
+ reportMode(eligibilityReason);
  if(weapon_motion::gun(weaponFrame.type)||weapon_motion::melee(weaponFrame.type))nativeRifleLanding.apply(root.y,actorGrounded,time);
  else nativeRifleLanding={};
 const double impactClock=double(GetTickCount64())*.001;
@@ -1212,14 +1695,18 @@ const double impactClock=double(GetTickCount64())*.001;
  }
 #endif
  if(nativeImpactOnly){
+  shoulderSupport={};shoulderSupportAmmo=-1;
   applyBodyHits(indices,yaw,impactClock,true);commitPose();traceNpcPose(time,root,yaw);return;
  }
  if(nativeRifleAirborne){
+  captureWeaponGrip(indices,yaw,time);
+  const bool enteringAir=poseTransition.source!=PoseSource::nativeAir;finishPoseTransition();applyWeaponSupport(indices,yaw,time);
   // Keep the game's airborne body/leg pose. Only the rifle's two-hand frame
   // receives secondary weight; HOLD locomotion resumes on supported ground.
   if(weapon_motion::melee(weaponFrame.type))applyMeleeWeight(indices,yaw,time);
-  else if(nativeLongGun())applyNativeRifle(indices,yaw,time);else if(weaponGrip.valid)applyWeapon(indices,yaw,time);
-  applyWeaponHead(indices,yaw,time);applyBodyHits(indices,yaw,impactClock);commitPose();resetPending=true;return;
+  else if(nativeGunBodyController(true))applyNativeRifle(indices,yaw,time);
+  else if(weaponBank.ready&&(weaponGrip.valid||(weapon_motion::sidearm(weaponFrame.type)&&weaponFrame.mode==weapon_motion::Mode::relaxed)))applyWeapon(indices,yaw,time);
+  applyWeaponHead(indices,yaw,time);applyBodyHits(indices,yaw,impactClock);commitPose();if(enteringAir)resetPending=true;return;
  }
  if(time!=lastTime){
   if(time<lastTime||time-lastTime>.15f)resetPending=true;
@@ -1242,7 +1729,8 @@ const double impactClock=double(GetTickCount64())*.001;
  const bool magazineReload=handling.reload&&weaponFamilyBank(weaponFrame.type,weaponFrame.reloadKind).ready;
  const bool supportedWeaponAction=weaponFrame.mode!=weapon_motion::Mode::jam&&(weaponFrame.mode!=weapon_motion::Mode::reload||magazineReload);
  const bool relaxedPistol=weapon_motion::sidearm(weaponFrame.type)&&weaponFrame.mode==weapon_motion::Mode::relaxed;
- const bool nativeRifle=nativeLongGun()&&(weaponFrame.drawn||weaponFrame.mode!=weapon_motion::Mode::none);
+ // Camera view never selects a different body weapon controller.
+ const bool nativeRifle=nativeGunBodyController(false);
  const bool weaponOverlay=!nativeRifle&&weaponBank.ready&&(weaponGrip.valid||relaxedPistol)&&supportedWeaponAction&&weapon_motion::gun(weaponFrame.type)&&(weaponFrame.mode!=weapon_motion::Mode::none||weaponFilter.valid);
  const bool nativeMelee=weapon_motion::melee(weaponFrame.type)&&(weaponFrame.drawn||weaponFrame.mode==weapon_motion::Mode::equip||weaponFrame.mode==weapon_motion::Mode::holster);
  const bool walkingMelee=weapon_motion::walkingMelee(weaponFrame.type,weaponFrame.drawn,weaponFrame.aiming,weaponFrame.mode);
@@ -1250,19 +1738,19 @@ const double impactClock=double(GetTickCount64())*.001;
 
  const int route=int(weaponOverlay)|(int(nativeUpper)<<1)|(int(walkingMelee)<<2);
  if(reportedForm!=weaponFrame.form||reportedOverlay!=route){
-  char message[320];sprintf_s(message,"Weapon routing: form=%08X type=%u reload=%u overlay=%u grip=%u bank=%u mechanical=%u native_rifle=%u native_upper=%u walking_melee=%u",weaponFrame.form?read<unsigned>(weaponFrame.form,0xC):0,weaponFrame.type,weaponFrame.reloadKind,unsigned(weaponOverlay),unsigned(weaponGrip.valid),unsigned(weaponFamilyBank(weaponFrame.type,weaponFrame.reloadKind).ready),unsigned(handling.mechanical),unsigned(nativeRifle),unsigned(nativeUpper),unsigned(walkingMelee));log(message);
+  char message[448];sprintf_s(message,"Weapon routing: form=%08X type=%u reload=%u overlay=%u grip=%u bank=%u mechanical=%u native_rifle=%u native_upper=%u walking_melee=%u mode=%u group=%u phase=%.4f aiming=%u drawn=%u",weaponFrame.formId,weaponFrame.type,weaponFrame.reloadKind,unsigned(weaponOverlay),unsigned(weaponGrip.valid),unsigned(weaponFamilyBank(weaponFrame.type,weaponFrame.reloadKind).ready),unsigned(handling.mechanical),unsigned(nativeRifle),unsigned(nativeUpper),unsigned(walkingMelee),unsigned(weaponFrame.mode),weaponFrame.group,weaponFrame.phase,unsigned(weaponFrame.aiming),unsigned(weaponFrame.drawn));log(message);
   reportedForm=weaponFrame.form;reportedOverlay=route;
  }
  if(!supportedWeaponAction)weaponFilter={};
- canonicalPose(root,yaw,indices[0],nativeUpper);
- // Hold our last procedural pose during a delayed helper frame; do not expose
- // a native walk frame between responses. Cold start holds the fixed base pose.
- if(!received||latest.session!=session){
+ // Keep native motion through cold/restarted sessions. Once this session has
+ // supplied a pose, ordinary delayed responses retain the existing behavior.
+ if(!helperPoseFresh(GetTickCount64(),received)||!canonicalPoseForResponse(root,yaw,indices[0],nativeUpper)){
   stale++;
-  if(GetTickCount64()-lastLog>1000){log(actorIsPlayer?"Waiting for player helper 5182; holding base pose":"Waiting for NPC helper 5183; holding base pose");lastLog=GetTickCount64();}
-  applyBodyHits(indices,yaw,impactClock);commitPose();return;
+  if(GetTickCount64()-lastLog>1000){log(actorIsPlayer?"Waiting for player helper 5182; preserving native pose":"Waiting for NPC helper 5183; preserving native pose");lastLog=GetTickCount64();}
+  finishPoseTransition();applyBodyHits(indices,yaw,impactClock);commitPose();return;
  }
  if(GetTickCount64()-received>150)stale++;
+ transitionSource=PoseSource::proceduralGround;
  const double angle=-(yaw-latest.yaw);Quat turn{std::cos(angle*.5),0,std::sin(angle*.5),0};
  Vec3 desired[21];for(unsigned i=0;i<21;i++)desired[i]=root+rotate(turn,{latest.points[i][0],latest.points[i][1],latest.points[i][2]});
  // Retain the game's foot length when locating the toe sample. A source
@@ -1327,8 +1815,9 @@ const double impactClock=double(GetTickCount64())*.001;
  contact::applyLift(worldContacts,desired);
  // Unsupported actions retain their native upper body. Supported guns receive
  // HOLD body motion followed by an independent grip-constrained arm layer.
- const Vec3 translation=desired[0]-at(0);if(length(translation)>.7){resetPending=true;applyBodyHits(indices,yaw,impactClock);commitPose();return;}
+ const Vec3 translation=desired[0]-at(0);if(length(translation)>.7){transitionSource=PoseSource::nativeWait;resetPending=true;applyBodyHits(indices,yaw,impactClock);commitPose();return;}
  translateBodyToPelvis(indices[0],desired[0]);
+ const bool neutralMelee=neutralMeleeTorso(walkingMelee,nativeUpper,latest.flags);
  if(!nativeUpper){
   // Pelvis and Spine are sibling branches in Fallout. Apply pelvis orientation
   // at their shared root, then counter-rotate the spine from the source pose.
@@ -1337,14 +1826,15 @@ const double impactClock=double(GetTickCount64())*.001;
   // LAFAN: rotate the shared branch about the pelvis rather than letting its
   // off-center root pivot translate the torso and produce a sudden chest drop.
   if(latest.flags&64u)translateBodyToPelvis(indices[0],desired[0]);
+  if(neutralMelee)alignMeleeChest(indices,desired);
   for(int start:{1,2}){
    if(latest.flags&32u){
     const Quat facing{std::cos(yaw*.5),0,-std::sin(yaw*.5),0};
     const Quat delta=swing({0,1,0},desired[start+1]-desired[start]);
     Vec3 anatomy=rest[indices[start+1]].position-rest[indices[start]].position;
-    // A captured idle pose is not a bind pose: don't bake its sideways lean
-    // into every future 100STYLE frame. Keep anatomical forward curvature.
-    if(latest.flags&128u)anatomy.x=0;
+    // A captured weapon pose is not a bind pose. Source neutral-relative
+    // directions own the torso tilt; only its segment length is anatomical.
+    anatomy=locomotionTorsoAnatomy(anatomy,latest.flags);
     aim(indices[start],indices[start+1],rotate(delta,rotate(facing,anatomy)));
    }else aim(indices[start],indices[start+1],desired[start+1]-desired[start]);
   }
@@ -1354,7 +1844,7 @@ const double impactClock=double(GetTickCount64())*.001;
    const Quat facing{std::cos(yaw*.5),0,-std::sin(yaw*.5),0};
    const Quat neckDelta=swing({0,1,0},desired[4]-desired[3]);
    Vec3 neckAnatomy=rest[indices[4]].position-rest[indices[3]].position;
-   if(latest.flags&128u)neckAnatomy.x=0;
+   neckAnatomy=locomotionTorsoAnatomy(neckAnatomy,latest.flags);
    aim(indices[3],indices[4],rotate(neckDelta,rotate(facing,neckAnatomy)));
    const Quat baseHead=facing*rest[indices[4]].rotation;
    const Quat upright=swing(rotate(baseHead,{1,0,0}),{0,1,0})*baseHead;
@@ -1391,17 +1881,20 @@ const double impactClock=double(GetTickCount64())*.001;
    if(latest.flags&128u){
     // 100STYLE encodes an absolute neutral-relative shoulder direction.
     // Aim from captured anatomy so inherited torso lean is not applied twice.
-    const Vec3 neutral=rotate(facing,rest[indices[start]].position-rest[indices[start-1]].position);
+    Vec3 anatomy=rest[indices[start]].position-rest[indices[start-1]].position;
+    if(neutralMelee)anatomy=neutralMeleeShoulder(anatomy,sign);
+    const Vec3 neutral=rotate(facing,anatomy);
     aim(indices[start-1],indices[start],rotate(shoulderDelta,neutral));
    }else transform(indices[start-1],shoulderDelta);
   }else aim(indices[start-1],indices[start],desired[start]-desired[start-1]);
   aimChain(indices[start],indices[start+1],indices[start+2],desired[start+1]-desired[start],desired[start+2]-desired[start+1]);
  }
+ transitionPlanted[0]=planted[0];transitionPlanted[1]=planted[1];finishPoseTransition();applyWeaponSupport(indices,yaw,time);
  if(walkingMelee)applyWalkingMeleeGrip(indices);
  else if(weapon_motion::melee(weaponFrame.type))applyMeleeWeight(indices,yaw,time);
  else if(nativeRifle)applyNativeRifle(indices,yaw,time);
  else if(weaponOverlay)applyWeapon(indices,yaw,time);
- 
+
  const bool nativeOneHandAction=weaponFrame.type==1&&nativeMelee&&!walkingMelee;
  applyUpperRelease(indices,nativeRifle||nativeOneHandAction,nativeUpper&&!nativeRifle&&!nativeOneHandAction,time);
  applyWeaponHead(indices,yaw,time);
@@ -1424,8 +1917,8 @@ const double impactClock=double(GetTickCount64())*.001;
 void beforeGuarded(Object* node){__try{
  previousNpcLocalMatches=previousNpcLocalCount=0;
  restore(node);}__except(EXCEPTION_EXECUTE_HANDLER){count=0;faulted=true;log("Restore fault; adapter disabled");}}
-void rollbackGuarded(){__try{for(unsigned i=0;i<count;i++){nodes[i].node->world=nodes[i].base;nodes[i].corrected=nodes[i].base;if(nodes[i].localWritten){nodes[i].node->local=nodes[i].baseLocal;nodes[i].localWritten=false;}}}__except(EXCEPTION_EXECUTE_HANDLER){count=0;}}
-void afterGuarded(Object* node,binding::Owner owner){__try{after(node,owner);}__except(EXCEPTION_EXECUTE_HANDLER){rollbackGuarded();faulted=true;log("Pose fault; restored native pose and disabled adapter");}}
+void rollbackGuarded(){__try{for(unsigned i=0;i<count;i++){nodes[i].node->world=nodes[i].base;nodes[i].corrected=nodes[i].base;if(nodes[i].localWritten){nodes[i].node->local=nodes[i].baseLocal;nodes[i].localWritten=false;}}refreshCollectedBounds();}__except(EXCEPTION_EXECUTE_HANDLER){count=0;}}
+void afterGuarded(Object* node,binding::Owner owner){__try{after(node,owner);if(!transitionFinished){poseTransition={};shoulderSupport={};shoulderSupportAmmo=-1;}}__except(EXCEPTION_EXECUTE_HANDLER){rollbackGuarded();faulted=true;log("Pose fault; restored native pose and disabled adapter");}}
 // The hook is serialized by busy. Swap the complete actor context around one
 // update, leaving neutral scratch state outside dispatch. Never copy a pose or
 // a network response from one actor into another actor's context.
@@ -1460,7 +1953,7 @@ ActorContext* contextFor(const binding::Owner& owner){
  // it never dereferences an unloaded scene object.
  for(auto it=actorContexts.begin();it!=actorContexts.end();){if(now-it->second->touched>30000)it=actorContexts.erase(it);else ++it;}
  auto it=actorContexts.find(owner.formId);
- if(it!=actorContexts.end()&&(it->second->actor!=owner.actor||it->second->root!=owner.loadedRoot||it->second->cell!=owner.cell)){actorContexts.erase(it);it=actorContexts.end();}
+ if(it!=actorContexts.end()&&(it->second->actor!=owner.actor||it->second->root!=owner.loadedRoot)){actorContexts.erase(it);it=actorContexts.end();}
  if(it==actorContexts.end()){
   if(actorContexts.size()>=256)return nullptr;
   auto entry=std::make_unique<ActorContext>();entry->saved_channel=openActorChannel();
@@ -1468,7 +1961,18 @@ ActorContext* contextFor(const binding::Owner& owner){
   entry->actor=owner.actor;entry->root=owner.loadedRoot;entry->cell=owner.cell;entry->form=owner.formId;
   it=actorContexts.emplace(owner.formId,std::move(entry)).first;
  }
- it->second->touched=now;return it->second.get();
+ auto& context=*it->second;
+ if(context.cell!=owner.cell){
+  // Ordinary exterior cell boundaries do not replace the actor's skeleton.
+  // Keep pose ownership, canonical anatomy and the live helper session; only
+  // physics-dependent history belongs to the old cell. Discarding the entire
+  // context here repeatedly restarted calibration while walking across a grid.
+  context.cell=owner.cell;context.saved_terrainState={};context.saved_terrainSession=0;context.saved_terrainTime=-1;
+  context.saved_worldContacts={};context.saved_contactSession=0;context.saved_contactTime=-1;
+  context.saved_lastGroundedTick=0;context.saved_landingGate={};
+  for(auto& rays:context.saved_footRays)for(auto& ray:rays)ray={};
+ }
+ context.touched=now;return &context;
 }
 void finishNpcImpact(Object* parent,const binding::Owner& owner){
  if(owner.lifeState||!owner.process){bodyHits={};npcImpactPending=false;return;}
@@ -1494,11 +1998,114 @@ void finishNpcImpact(Object* parent,const binding::Owner& owner){
  const Vec3 root{read<float>(owner.actor,0x2C)/70.,read<float>(owner.actor,0x34)/70.,-read<float>(owner.actor,0x30)/70.};
  traceNpcPose(float(now),root,float(yaw),true);
 }
-void finishNpcImpactGuarded(Object* parent,const binding::Owner& owner){__try{finishNpcImpact(parent,owner);}__except(EXCEPTION_EXECUTE_HANDLER){rollbackGuarded();faulted=true;log("Late NPC impact fault; restored pose and disabled adapter");}}
+void finishNpcImpactGuarded(Object* parent,const binding::Owner& owner){__try{currentBoundRoot=static_cast<Object*>(owner.loadedRoot);finishNpcImpact(parent,owner);}__except(EXCEPTION_EXECUTE_HANDLER){rollbackGuarded();faulted=true;log("Late NPC impact fault; restored pose and disabled adapter");}}
+// The chase prototype uses native animation. Match both its local base ID and
+// exact name so the exclusion survives load-order changes without affecting
+// unrelated actors whose plugins happen to allocate the same local ID.
+bool nativeChaseActor(const binding::Owner& owner){
+ __try{
+  if(owner.isPlayer||!owner.actor)return false;
+  const auto base=*reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(owner.actor)+0x1C);
+  if(!base)return false;
+  const unsigned id=*reinterpret_cast<unsigned*>(base+0xC)&0xFFFFFF;
+  const auto name=*reinterpret_cast<const char**>(base+0xD4);
+  return name&&((id==0x800&&!strcmp(name,"Diddy (prototype)"))||(id==0x805&&!strcmp(name,"Diddy (crawler)")));
+ }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+struct ChaseRunBone {Object* node{};Transform native{},posed{};};
+struct ChaseRunState {
+ void* actor{};Object* root{};Vec3 lastPosition{};double lastTime{},weight{};
+ ChaseRunBone bones[256]{};unsigned count{};
+} chaseRun;
+// This overlay changes only upper-body world transforms after the native pass.
+// It never writes root placement, local transforms, scale, or leg animation.
+unsigned chaseTree(Object* node,Object** output,unsigned used=0,unsigned depth=0){
+ if(!node||used>=256||depth>40)return used;
+ output[used++]=node;
+ if(!reinterpret_cast<Object*(__thiscall*)(Object*)>(node->vtable[3])(node))return used;
+ auto bytes=reinterpret_cast<unsigned char*>(node);
+ auto children=*reinterpret_cast<Object***>(bytes+0xA0);
+ unsigned size=*reinterpret_cast<unsigned short*>(bytes+0xA6);
+ if(size>256||(!children&&size))return used;
+ for(unsigned i=0;i<size;i++)if(children[i]&&children[i]->parent==node)
+  used=chaseTree(children[i],output,used,depth+1);
+ return used;
+}
+Quat chaseRunOffset(const char* name,double time,double weight){
+ auto armSample=[](double phase){
+  double p=std::fmod(phase/chaseRunCycleSeconds,1.);if(p<0)p+=1;
+  p*=64;const unsigned i=unsigned(p);const double f=p-i;
+  return chaseRunArmSamples[i]*(1-f)+chaseRunArmSamples[(i+1)%64]*f;
+ };
+ double pitch=0,roll=0;
+ if(!strcmp(name,"Bip01 Spine"))pitch=.20;
+ else if(!strcmp(name,"Bip01 Spine1")){pitch=.12;roll=.06*std::sin(time*8.5);}
+ else if(!strcmp(name,"Bip01 Neck")){pitch=-.12;roll=.10;}
+ else if(!strcmp(name,"Bip01 Head")){roll=.10+.045*std::sin(time*17.);}
+ else if(!strcmp(name,"Bip01 L Clavicle")){pitch=.10;roll=.10;}
+ else if(!strcmp(name,"Bip01 R Clavicle")){pitch=.10;roll=-.10;}
+ else if(!strcmp(name,"Bip01 L UpperArm")){pitch=armSample(time);roll=.04;}
+ else if(!strcmp(name,"Bip01 R UpperArm")){pitch=armSample(time+chaseRunCycleSeconds*.5);roll=-.04;}
+ const double x=pitch*weight*.5,z=roll*weight*.5;
+ return normalize(Quat{std::cos(x),std::sin(x),0,0}*Quat{std::cos(z),0,0,std::sin(z)});
+}
+void chaseRunRestore(Object* node,const binding::Owner& owner){
+ if(chaseRun.actor!=owner.actor||chaseRun.root!=node){chaseRun={};chaseRun.actor=owner.actor;chaseRun.root=node;return;}
+ Object* live[256]{};unsigned n=chaseTree(node,live);
+ for(unsigned i=0;i<n;i++)for(unsigned j=0;j<chaseRun.count;j++)
+  if(live[i]==chaseRun.bones[j].node&&!memcmp(&live[i]->world,&chaseRun.bones[j].posed,sizeof(Transform)))
+   live[i]->world=chaseRun.bones[j].native;
+ chaseRun.count=0;
+}
+#include "crawler_surface_runtime.hpp"
+#include "chase_crawl.hpp"
+void chaseRunApply(Object* node,const binding::Owner& owner){
+ if(crawlerActor(owner)){chaseCrawlApply(node,owner,GetTickCount64()*.001);return;}
+ const auto p=static_cast<unsigned char*>(owner.actor);
+ const Vec3 here{*reinterpret_cast<float*>(p+0x2C),*reinterpret_cast<float*>(p+0x30),*reinterpret_cast<float*>(p+0x34)};
+ const double now=GetTickCount64()*.001,dt=now-chaseRun.lastTime;
+ if(dt>.002){
+  double speed=0;if(dt<.3)speed=std::hypot(here.x-chaseRun.lastPosition.x,here.y-chaseRun.lastPosition.y)/dt;
+  const double target=owner.lifeState||speed>1000?0:std::clamp((speed-65)/100.,0.,1.);
+  chaseRun.weight+=(target-chaseRun.weight)*(1-std::exp(-std::min(dt,.1)*12));
+  chaseRun.lastPosition=here;chaseRun.lastTime=now;
+ }
+ if(owner.lifeState||chaseRun.weight<.001)return;
+ Object* live[256]{};unsigned n=chaseTree(node,live);bool changed[256]{};
+ for(unsigned i=0;i<n;i++){
+  auto& object=*live[i];if(!object.name||!valid(object.world)||!valid(object.local))continue;
+  int parent=-1;for(unsigned j=0;j<i;j++)if(live[j]==object.parent){parent=int(j);break;}
+  bool own=!strcmp(object.name,"Bip01 Spine")||!strcmp(object.name,"Bip01 Spine1")||!strcmp(object.name,"Bip01 Neck")||!strcmp(object.name,"Bip01 Head")||!strcmp(object.name,"Bip01 L Clavicle")||!strcmp(object.name,"Bip01 R Clavicle")||!strcmp(object.name,"Bip01 L UpperArm")||!strcmp(object.name,"Bip01 R UpperArm");
+  if(!own&&(parent<0||!changed[parent]))continue;
+  auto& saved=chaseRun.bones[chaseRun.count++];saved.node=&object;saved.native=object.world;
+  if(parent>=0&&changed[parent]){
+   const auto& pt=object.parent->world;
+   setPosition(object.world,position(pt)+rotate(runtime::rotation(pt.rotation),position(object.local)*pt.scale));
+   object.world.rotation=rotated(object.local.rotation,runtime::rotation(pt.rotation));
+  }
+  if(own){
+   const auto q=runtime::rotation(object.world.rotation);
+   object.world.rotation=rotated(object.world.rotation,q*chaseRunOffset(object.name,now,chaseRun.weight)*inverse(q));
+  }
+  changed[i]=true;saved.posed=object.world;
+ }
+}
+#include "npc_transition_capture.hpp"
+#include "player_start_capture.hpp"
+void chaseRunRestoreGuarded(Object* node,const binding::Owner& owner){__try{chaseRunRestore(node,owner);}__except(EXCEPTION_EXECUTE_HANDLER){chaseRun={};}}
+void chaseRunApplyGuarded(Object* node,const binding::Owner& owner){__try{chaseRunApply(node,owner);}__except(EXCEPTION_EXECUTE_HANDLER){chaseRun={};}}
 void dispatch(int slot,Object* node,UpdateData* data,unsigned flags){
+#ifdef FPA_WEAPON_GAME_TRIAL
+ if(data&&!data->parallel)fpa::enhanced_camera::install();
+#endif
  if(data&&!data->parallel&&node&&node->name&&!strcmp(node->name,"Bip01")&&!deferredImpactParent){
   binding::Owner owner{};
   if(binding::findOwner(node,owner)&&!owner.isPlayer){
+   if(nativeChaseActor(owner)){
+    if(busy.test_and_set(std::memory_order_acquire)){previous[slot](node,data,flags);return;}
+    chaseRunRestoreGuarded(node,owner);previous[slot](node,data,flags);
+    chaseRunApplyGuarded(node,owner);busy.clear(std::memory_order_release);return;
+   }
    if(busy.test_and_set(std::memory_order_acquire)){previous[slot](node,data,flags);return;}
    busy.clear(std::memory_order_release);
    deferredImpactParent=node;previous[slot](node,data,flags);deferredImpactParent=nullptr;
@@ -1506,26 +2113,39 @@ void dispatch(int slot,Object* node,UpdateData* data,unsigned flags){
    binding::Owner refreshed{};auto found=actorContexts.find(owner.formId);
    if(binding::findOwner(node,refreshed)&&refreshed.actor==owner.actor&&refreshed.loadedRoot==owner.loadedRoot&&refreshed.cell==owner.cell&&found!=actorContexts.end()){
     auto* context=found->second.get();actorIsPlayer=false;actorFormId=owner.formId;
-    context->exchange();finishNpcImpactGuarded(node,refreshed);context->exchange();actorIsPlayer=true;actorFormId=0;
+    context->exchange();finishNpcImpactGuarded(node,refreshed);npc_capture::final(node,refreshed);context->exchange();actorIsPlayer=true;actorFormId=0;
    }
    busy.clear(std::memory_order_release);return;
   }
  }
 
- if(!data||data->parallel||!node||!node->name||strcmp(node->name,"Bip01 NonAccum")||busy.test_and_set(std::memory_order_acquire)){previous[slot](node,data,flags);return;}
+ if(!data||data->parallel||!node||!node->name||strcmp(node->name,"Bip01 NonAccum")){previous[slot](node,data,flags);return;}
+ if(busy.test_and_set(std::memory_order_acquire)){previous[slot](node,data,flags);return;}
  binding::Owner owner{};
 #ifdef FPA_WEAPON_GAME_TRIAL
  if(player_view::target(node)){player_view::before(node);previous[slot](node,data,flags);player_view::after(node);}
  else
 #endif
  if(binding::findOwner(node,owner)){
+  if(nativeChaseActor(owner)){previous[slot](node,data,flags);busy.clear(std::memory_order_release);return;}
   auto* context=contextFor(owner);
   if(context){
    actorIsPlayer=owner.isPlayer;actorFormId=owner.formId;endpoint.sin_port=htons(owner.isPlayer?5182:5183);
-   context->exchange();beforeGuarded(node);previous[slot](node,data,flags);
+   context->exchange();currentBoundRoot=static_cast<Object*>(owner.loadedRoot);
+#ifdef FPA_WEAPON_GAME_TRIAL
+   if(owner.isPlayer)movement::testControlTick();
+#endif
+   beforeGuarded(node);previous[slot](node,data,flags);
    binding::Owner refreshed{};
-   if(binding::findOwner(node,refreshed)&&refreshed.actor==owner.actor&&refreshed.loadedRoot==owner.loadedRoot&&refreshed.cell==owner.cell)afterGuarded(node,refreshed);
+   const bool sameOwner=binding::findOwner(node,refreshed)&&refreshed.actor==owner.actor&&refreshed.loadedRoot==owner.loadedRoot&&refreshed.cell==owner.cell;
+   if(sameOwner){
+#ifdef FPA_WEAPON_GAME_TRIAL
+    if(!refreshed.isPlayer)movement::observeNpc(refreshed);
+#endif
+    npc_capture::native(node,refreshed);player_start_capture::before(node,refreshed);afterGuarded(node,refreshed);player_start_capture::after(node,refreshed);
+   }
    else {count=0;resetPending=true;}
+   if(owner.isPlayer){const unsigned flags=(sameOwner?4u:0u)|(enabled?1u:0u)|(faulted?2u:0u);playerPoseDiagnosticState.store((GetTickCount64()<<3)|flags,std::memory_order_release);}
    context->exchange();actorIsPlayer=true;actorFormId=0;
   }else previous[slot](node,data,flags);
  }
@@ -1538,6 +2158,11 @@ void __fastcall rigid(Object* n,void*,UpdateData* d,unsigned f){dispatch(2,n,d,f
 bool compatible(const FOSEInterface* f){return f&&!f->isEditor&&f->foseVersion>=PACKED_FOSE_VERSION&&f->runtimeVersion==FALLOUT_VERSION_1_7;}
 }
 extern "C" __declspec(dllexport) bool FOSEPlugin_Query(const FOSEInterface* f,PluginInfo* info) noexcept {if(!info)return false;info->infoVersion=PluginInfo::kInfoVersion;info->name="FalloutMesquida";info->version=1;return compatible(f);}
+extern "C" __declspec(dllexport) void __cdecl FPA_GetPlayerPoseDiagnostic(unsigned* flags,unsigned long long* tick) noexcept {
+ const auto state=playerPoseDiagnosticState.load(std::memory_order_acquire);
+ if(flags)*flags=unsigned(state&7u);
+ if(tick)*tick=state>>3;
+}
 extern "C" __declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* f) noexcept {
  if(!compatible(f))return false;
  if(!GetEnvironmentVariableW(L"LOCALAPPDATA",logPath,MAX_PATH)||wcslen(logPath)>MAX_PATH-80)return false;
@@ -1578,5 +2203,6 @@ extern "C" __declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* f) no
  hit_events::setMeleeEnabled(true);
  log(hit_events::install()?"Bullet, beam and melee delivered-hit reactions enabled":"Melee hit hook unavailable; movement inertia remains enabled");
 #endif
+ surfaceConfigure(f);
  log("Installed Mesquida human adapter (player 5182, NPC 5183); waiting for local helper; F8 toggles");return true;
 }

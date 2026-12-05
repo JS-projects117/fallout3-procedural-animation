@@ -1,5 +1,44 @@
-param([string]$GameDirectory='C:\Program Files (x86)\Steam\steamapps\common\Fallout 3 goty')
+param([string]$GameDirectory='C:\Program Files (x86)\Steam\steamapps\common\Fallout 3 goty',[switch]$ConfigureOnly)
 $ErrorActionPreference='Stop'
+# Native DirectInput mouse mode: bBackground Mouse=1 selects flags6
+# (FOREGROUND|NONEXCLUSIVE), instead of flags5 (FOREGROUND|EXCLUSIVE).
+# Verified in Fallout3 1.7.0.3 at BEA087/BEA0CE. This neither moves the cursor
+# nor changes focus, and permits the pointer to leave the window normally.
+function Set-LaunchIniValue([string]$Path,[string]$Section,[string]$Key,[string]$Value) {
+    if(!(Test-Path -LiteralPath $Path)){throw "Required game INI is missing: $Path"}
+    $original=[IO.File]::ReadAllText($Path)
+    $sectionPattern='(?ms)(^\['+[regex]::Escape($Section)+'\][^\r\n]*\r?\n)(.*?)(?=^\[|\z)'
+    $sectionMatch=[regex]::Match($original,$sectionPattern)
+    $newline=if($original.Contains("`r`n")){"`r`n"}else{"`n"}
+    if($sectionMatch.Success){
+        $body=$sectionMatch.Groups[2].Value
+        $keyPattern='(?m)^'+[regex]::Escape($Key)+'=[^\r\n]*'
+        if([regex]::IsMatch($body,$keyPattern)){$body=[regex]::Replace($body,$keyPattern,($Key+'='+$Value))}
+        else {$body=$Key+'='+$Value+$newline+$body}
+        $updated=$original.Substring(0,$sectionMatch.Index)+$sectionMatch.Groups[1].Value+$body+$original.Substring($sectionMatch.Index+$sectionMatch.Length)
+    }else{$updated=$original+$newline+'['+$Section+']'+$newline+$Key+'='+$Value+$newline}
+    if($updated -ne $original){
+        $backupDirectory=Join-Path (Split-Path $PSScriptRoot) ('out\backups\launch-input-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+        New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+        Copy-Item -LiteralPath $Path -Destination (Join-Path $backupDirectory ([IO.Path]::GetFileName($Path)))
+        [IO.File]::WriteAllText($Path,$updated,[Text.Encoding]::Default)
+    }
+    $check=[IO.File]::ReadAllText($Path)
+    $checkSection=[regex]::Match($check,$sectionPattern)
+    $expected='(?m)^'+[regex]::Escape($Key)+'='+[regex]::Escape($Value)+'\r?$'
+    if(!$checkSection.Success -or ![regex]::IsMatch($checkSection.Groups[2].Value,$expected)){
+        throw "Launch setting did not persist: $Section/$Key in $Path"
+    }
+}
+$gameSettings=Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Fallout3'
+Set-LaunchIniValue (Join-Path $gameSettings 'Fallout.ini') 'Controls' 'bBackground Mouse' '1'
+# Keep game/menu updates alive without acquiring background keyboard/mouse input.
+Set-LaunchIniValue (Join-Path $gameSettings 'Fallout.ini') 'General' 'bAlwaysActive' '1'
+Set-LaunchIniValue (Join-Path $gameSettings 'FalloutPrefs.ini') 'Display' 'bFull Screen' '0'
+if($ConfigureOnly){
+    Write-Output 'Verified windowed mode, nonexclusive foreground mouse, and background game updates. No process launched.'
+    return
+}
 $helper=Join-Path $GameDirectory 'Data\FOSE\Plugins\mesquida-runtime\game-bridge.mjs'
 $settings=Join-Path (Split-Path $helper) 'preferred-settings.json'
 if (!(Test-Path -LiteralPath $helper)) { throw 'Mesquida runtime is not installed.' }
@@ -53,15 +92,7 @@ if($hold){
         if(!(Get-NetUDPEndpoint -LocalPort 5183 -ErrorAction SilentlyContinue)){throw 'NPC helper did not start; game was not launched.'}
     }
 }
-$prefs=Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Fallout3\FalloutPrefs.ini'
-if(Test-Path -LiteralPath $prefs){
-    $text=[IO.File]::ReadAllText($prefs)
-    if($text -match '(?m)^bFull Screen='){
-        $text=[regex]::Replace($text,'(?m)^bFull Screen=.*$','bFull Screen=0')
-        [IO.File]::WriteAllText($prefs,$text,[Text.Encoding]::Default)
-    }
-}
 if(!(Get-Process Fallout3 -ErrorAction SilentlyContinue)){
     Start-Process -FilePath (Join-Path $GameDirectory 'fose_loader.exe') -WorkingDirectory $GameDirectory
 }
-Write-Output 'Mesquida helper ready; Fallout 3 requested in windowed mode. F8 toggles the adapter.'
+Write-Output 'Mesquida helper ready; Fallout 3 requested windowed with nonexclusive mouse input. F8 toggles the adapter.'
