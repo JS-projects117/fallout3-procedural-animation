@@ -9,6 +9,7 @@
 #include "enhanced_camera_runtime.hpp"
 #include "rotation_bridge.hpp"
 #include "camera_pose.hpp"
+#include "development_capture.hpp"
 namespace fpa::enhanced_camera {namespace {
 struct Transform {probe::Matrix rotation;float p[3],scale;};
 struct Object {void** vtable;unsigned refs;const char* name;char a[12];Object* parent;void* collision;char b[20];Transform local,world;};
@@ -49,7 +50,7 @@ void __cdecl cameraHook(Object* camera){
  if(weaponReferenceCapture){__try{weaponReferenceCapture();}__except(EXCEPTION_EXECUTE_HANDLER){weaponReferenceCapture=nullptr;log("Weapon reference subscriber disabled after invalid scene access");}}
  __try{capture(camera);}__except(EXCEPTION_EXECUTE_HANDLER){frame.valid=false;failed=true;log("Capture disabled after invalid scene access; EC callback retained");}
  // Optional diagnostic subscriber receives only an observation opportunity.
- if(observer){__try{observer(camera);}__except(EXCEPTION_EXECUTE_HANDLER){observer=nullptr;}}
+ if(developmentCapture&&observer){__try{observer(camera);}__except(EXCEPTION_EXECUTE_HANDLER){observer=nullptr;}}
 }
 bool installationDue(DWORD thread,unsigned long long now){
  DWORD unset=0;installationThread.compare_exchange_strong(unset,thread);
@@ -88,7 +89,9 @@ bool latestView(CameraFrame& out) noexcept{
 }
 void setObserver(Callback callback) noexcept{observer=callback;install();}
 }
+#ifndef FPA_DISTRIBUTION
 // Observer uses this export rather than installing a competing EC call patch.
 extern "C" __declspec(dllexport) void __cdecl FPA_SetEnhancedCameraObserver(void(__cdecl* callback)(void*)) noexcept {
  fpa::enhanced_camera::setObserver(reinterpret_cast<fpa::enhanced_camera::Callback>(callback));
 }
+#endif

@@ -300,10 +300,13 @@ struct NativeRifleSway {
   const double turnOmega=mode==Mode::relaxed?12:20,turnDecay=std::exp(-turnOmega*dt);
   const double errorTurn=turn-turnTarget,jTurn=turnVelocity+turnOmega*errorTurn;
   turn=turnTarget+(errorTurn+jTurn*dt)*turnDecay;turnVelocity=(turnVelocity-turnOmega*jTurn*dt)*turnDecay;
-  const double limit=mode==Mode::relaxed?.032:.008;
   // Alternating foot lift supplies a side-step signal even when the feet
   // have little forward separation. Fixed stance width cannot bias the sway.
   const double stride=(local[0].z-local[1].z)/.55+.45*(local[0].y-local[1].y)/.12;
+  return stepResponse(stride,mode,dt);
+ }
+ double stepResponse(double stride,Mode mode,double dt){
+  const double limit=mode==Mode::relaxed?.032:.008;
   const int side=stride>.20?1:stride<-.20?-1:strideSide;
   if(amount>.2&&side&&side!=strideSide){
    strideSide=side;++steps;stepTarget=.65+.65*random();driftTarget=(random()-.5)*.010;

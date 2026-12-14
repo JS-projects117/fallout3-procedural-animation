@@ -22,4 +22,12 @@ inline bool concurrentLocomotion(const Snapshot& idle,bool directional,std::uint
   &&!idle.pending&&!idle.other120&&!idle.other124&&directional
   &&idle.sequence==specialSequence&&specialGroup==2&&specialState!=0;
 }
+// A confirmed directional walk, run or turn owns the lower-body slot even while a
+// special idle plays upstairs. All other action and layer checks still apply.
+inline bool movingUnderIdle(bool player, bool grounded, unsigned moveGroup, bool moveActive,
+    const Snapshot& idle, std::uintptr_t special, unsigned group, unsigned state) {
+    const bool locomotion = (moveGroup >= 3 && moveGroup <= 10) || moveGroup == 15 || moveGroup == 16;
+    return !player && grounded && locomotion
+        && concurrentLocomotion(idle, moveActive, special, group, state);
+}
 }

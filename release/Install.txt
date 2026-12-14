@@ -1,0 +1,41 @@
+Fallout 3 Procedural Animation 1.0.0-rc1
+
+Requirements
+64-bit Windows 10 or 11, Fallout 3 GOTY executable version 1.7.0.3, and
+FOSE 1.2 beta 2. Verify your game starts through fose_loader.exe first.
+Disable the old FalloutProceduralAnimation.dll if upgrading from the alpha.
+Enhanced Camera is optional. Its head-relative mode controls the first-person
+camera when enabled. Use the native camera to try the custom running sway.
+
+Install
+Import the ZIP into a FOMOD-capable mod manager and enable the mod.
+In Vortex, deploy it. For a manual installation, copy the contents of the
+archive's Data folder into Fallout 3 GOTY's Data folder. No ESP is required.
+
+Play
+For a physical installation or Vortex deployment, double-click
+Data\FOSE\Plugins\mesquida-runtime\Play Fallout 3.cmd inside the game folder.
+Leave its window open while playing. It starts the player and NPC animation
+controllers on local UDP ports 5182 and 5183, launches FOSE, and closes both
+controllers when you exit the game. Close any old playtest helpers first.
+
+For Mod Organizer 2, add Windows PowerShell as an executable and run it from
+the profile where you installed the mod. Set Start in to your game folder.
+Use these arguments, replacing GAME with the absolute path to your game:
+-NoProfile -ExecutionPolicy RemoteSigned -File "GAME\Data\FOSE\Plugins\mesquida-runtime\Launch.ps1"
+If Windows marks the download as coming from the internet and blocks the
+script, review the files and unblock the trusted ZIP in Properties before
+extracting or installing it again.
+
+Controls
+F8 toggles the animation adapter. Hold Left Shift while running forward to
+sprint. Camera and movement settings live in FOSE\Plugins\FalloutMesquidaMotion.ini
+under Data. Restart the game after edits.
+
+Removal
+Exit Fallout, then disable/remove the package in your mod manager and deploy
+the change if required. For manual installs, remove the files listed in the
+archive's SHA256SUMS.txt under Data, restoring any files you backed up first.
+Existing playtest installs should use a separate profile or back up overlapping
+files before installing. Runtime logs are in %LOCALAPPDATA%\FalloutProceduralAnimation.
+See the Credits directory beside the launcher for source and adaptation notices.

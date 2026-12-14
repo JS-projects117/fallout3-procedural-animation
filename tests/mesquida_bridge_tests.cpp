@@ -876,6 +876,25 @@ int main(int argc,char** argv){
    }
    assert(length(v)<.001&&std::abs(view.bob)<.00001&&std::abs(view.roll)<.00001);
   }
+  for(int fps:{30,60,120}) {
+   for(double direction:{-1.,1.}) {
+    double previousPeak=0;
+    for(double speed:{1.5,3.,4.4,5.8}) {
+     classic_motion::View gait;
+     double peak=0,bank=0,fore=0;
+     for(int frame=0;frame<3*fps;++frame) {
+      gait.update({0,0,direction*speed},0,1./fps,true,false,.02,.014,.0145);
+      if(frame>fps) {
+       peak=std::max(peak,std::abs(gait.bob));
+       bank=std::max(bank,std::abs(gait.roll));
+       fore=std::max(fore,std::abs(gait.shift));
+      }
+     }
+     assert(peak>previousPeak+.002 && bank>.001 && fore>.001);
+     previousPeak=peak;
+    }
+   }
+  }
   StableKnee knee;Vec3 previous{};
   for(int i=0;i<3600;i++){
    const double t=i/60.,yaw=t*.4;const Quat heading{std::cos(yaw*.5),0,-std::sin(yaw*.5),0};

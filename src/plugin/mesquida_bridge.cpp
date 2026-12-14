@@ -13,12 +13,16 @@
 #include <unordered_map>
 #include <type_traits>
 #include "actor_binding.hpp"
+#include "development_capture.hpp"
 #include "enhanced_camera_runtime.hpp"
 #include "rotation_bridge.hpp"
 #include "world_ground_query.hpp"
 #include "terrain_steps.hpp"
 #include "fpa/locomotion.hpp"
 #include "contact_lock.hpp"
+#include "turn_response.hpp"
+#include "turn_steps.hpp"
+#include "armed_stride.hpp"
 #include "foot_sole_samples.hpp"
 #include "weapon_overlay.hpp"
 #include "weapon_load.hpp"
@@ -37,6 +41,7 @@
 #include "hit_events.hpp"
 #include "movement_runtime.hpp"
 #include "player_view_runtime.hpp"
+#include "first_person_runtime.hpp"
 #endif
 using UInt32=std::uint32_t;
 using UInt16=std::uint16_t;
@@ -74,7 +79,7 @@ const weapon_motion::Bank& weaponMotionBank(unsigned type,unsigned reload){
  const auto& selected=weaponFamilyBank(type,reload);return selected.ready?selected:weaponBank;
 }
 struct WeaponFrame {
- void* form{};unsigned type{},reloadKind{},group{},formId{};bool drawn{},aiming{};double phase{},pitch{};
+ void* form{};unsigned type{},reloadKind{},group{},formId{};bool drawn{},aiming{},fistCarry{};double phase{},pitch{};
  int loaded{-1};unsigned capacity{};bool lastShot{},emptyReload{true};
  weapon_motion::Mode mode{weapon_motion::Mode::none};
 };
@@ -142,7 +147,8 @@ const char* names[]={"Bip01 Pelvis","Bip01 Spine","Bip01 Spine2","Bip01 Neck","B
  "Bip01 R Thigh","Bip01 R Calf","Bip01 R Foot","Bip01 R Toe0","Bip01 R Clavicle","Bip01 R UpperArm","Bip01 R Forearm","Bip01 R Hand"};
 template<class T>T read(void* p,unsigned offset){return *reinterpret_cast<T*>(static_cast<unsigned char*>(p)+offset);}
 template<class T>T call(void* p,unsigned offset){return reinterpret_cast<T(__thiscall*)(void*)>((*static_cast<void***>(p))[offset/4])(p);}
-void log(const char* message){FILE* f=nullptr;if(!_wfopen_s(&f,logPath,L"a")&&f){fprintf(f,"tick=%llu pid=%lu actor=%08X %s\n",GetTickCount64(),GetCurrentProcessId(),actorFormId,message);fclose(f);}}
+bool startupComplete=false;
+void log(const char* message){if(!developmentCapture&&startupComplete&&!faulted)return;FILE* f=nullptr;if(!_wfopen_s(&f,logPath,L"a")&&f){fprintf(f,"tick=%llu pid=%lu actor=%08X %s\n",GetTickCount64(),GetCurrentProcessId(),actorFormId,message);fclose(f);}}
 Vec3 position(const Transform& t){return {t.p[0]/70.,t.p[2]/70.,-t.p[1]/70.};}
 void setPosition(Transform& t,Vec3 p){t.p[0]=float(p.x*70);t.p[1]=float(-p.z*70);t.p[2]=float(p.y*70);}
 probe::Matrix rotated(probe::Matrix m,Quat q){for(int c=0;c<3;c++){Vec3 v=rotate(q,{m.m[0][c],m.m[2][c],-m.m[1][c]});m.m[0][c]=float(v.x);m.m[1][c]=float(-v.z);m.m[2][c]=float(v.y);}return m;}
@@ -354,7 +360,7 @@ void applyWeaponHead(const int* indices,double yaw,double time){
  // Absolute look target avoids doubling the native aiming tilt or inheriting
  // a turned torso's roll. Rotate about the neck/head joints, never translate bones.
  transform(indices[4],blend(current,target,headAimWeight)*inverse(current));
- if(actorIsPlayer&&logPath[0]&&(time<headTraceTime||time-headTraceTime>.1)){
+ if(developmentCapture&&actorIsPlayer&&logPath[0]&&(time<headTraceTime||time-headTraceTime>.1)){
   static FILE* output=nullptr;if(!output){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"head-look-%lu.csv",GetCurrentProcessId());_wfopen_s(&output,path,L"w");if(output)fputs("time,yaw,camera_pitch,smoothed_pitch,weight,face_x,face_y,face_z\n",output);}}
   if(output){const auto face=rotate(runtime::rotation(nodes[indices[4]].node->world.rotation),{0,0,-1});fprintf(output,"%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",time,yaw,weaponFrame.pitch,headAimPitch,headAimWeight,face.x,face.y,face.z);fflush(output);}headTraceTime=time;
  }
@@ -382,7 +388,7 @@ void applyBodyHits(const int* indices,double yaw,double time,bool nativeOverlay=
  bodyHits.update(time);
  if(!actorIsPlayer&&deferredImpactParent&&count&&nodes[0].node->parent==deferredImpactParent){npcImpactPending=true;npcImpactNativeOverlay=nativeOverlay;return;}
  double activity=0;for(const auto& joint:bodyHits.joints)activity+=length(joint.value)+length(joint.velocity);
- if(activity>.0001&&logPath[0]&&(time<hitTraceTime||time-hitTraceTime>.033)){
+ if(developmentCapture&&activity>.0001&&logPath[0]&&(time<hitTraceTime||time-hitTraceTime>.033)){
   static FILE* output=nullptr;if(!output){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"body-impact-%lu.csv",GetCurrentProcessId());_wfopen_s(&output,path,L"w");if(output)fputs("actor,time,events,energy_events,chest_angle,head_angle,left_arm,right_arm,left_leg,right_leg,pelvis,left_forearm,right_forearm,left_hand,right_hand,left_calf,right_calf,left_foot,right_foot,neck,face,native_overlay\n",output);}}
   if(output){fprintf(output,"%08X,%.6f,%u,%u",actorFormId,time,bodyHits.events,bodyHits.energyEvents);for(const auto& joint:bodyHits.joints)fprintf(output,",%.6f",length(joint.value));fprintf(output,",%u\n",unsigned(nativeOverlay));fflush(output);}hitTraceTime=time;
  }
@@ -557,13 +563,24 @@ bool swimming(void* actor){
  // Verified in both YetAnotherFOSEExtender and ButcherPeteFOSE GameObjects.h.
  return read<unsigned char>(actor,0x141)!=0;
 }
+bool relaxedFists(void* proc, void* anim) {
+    if (!call<bool>(proc,0x450) || call<bool>(proc,0x400)) return false;
+    for (unsigned slot=0; slot<8; ++slot) {
+        auto clip=read<void*>(anim,0xE0+slot*4);
+        if (!clip || !read<unsigned>(clip,0x44)) continue;
+        const unsigned group=read<unsigned short>(anim,0x4C+slot*2)&255;
+        if (!(group==0 || weapon_motion::directionalMove(group) || (group>=17 && group<=22))) return false;
+    }
+    return true;
+}
 WeaponFrame inspectWeapon(void* actor,void* proc,void* anim){
  WeaponFrame out{};out.pitch=read<float>(actor,0x20);if(!std::isfinite(out.pitch))out.pitch=0;
  if(!weaponBank.ready)return out;
- auto entry=call<void*>(proc,0x148);if(!entry)return out;
+ auto entry=call<void*>(proc,0x148);if(!entry){out.fistCarry=relaxedFists(proc,anim);return out;}
  out.form=read<void*>(entry,8);if(!out.form||read<unsigned char>(out.form,4)!=0x28)return {};
  out.formId=read<unsigned>(out.form,0xC);
- out.type=read<unsigned char>(out.form,0xF4);if(!weapon_motion::gun(out.type)&&!weapon_motion::melee(out.type))return out;
+ out.type=read<unsigned char>(out.form,0xF4);if(out.type==0){out.fistCarry=relaxedFists(proc,anim);return out;}
+ if(!weapon_motion::gun(out.type)&&!weapon_motion::melee(out.type))return out;
  out.reloadKind=read<unsigned char>(out.form,0x103);
  out.drawn=call<bool>(proc,0x450);out.aiming=call<bool>(proc,0x400);
  out.pitch=read<float>(actor,0x20);if(!std::isfinite(out.pitch))out.pitch=0;
@@ -614,7 +631,8 @@ bool nativeAirPoseRoute(unsigned controller,bool unsupported,bool active,unsigne
  if(group==168)return true; // queued authored jump before controller becomes airborne
  return (nativeHistory||landingWindow)&&landingOrFallClip(group);
 }
-bool eligible(binding::Owner owner,float& time,bool& armed){
+bool eligible(binding::Owner owner,float& time,bool& armed,bool& lowerOnly){
+ lowerOnly=false;
  auto actor=owner.actor,proc=owner.process;if(!proc||owner.lifeState)return rejectAction("native: no process or dead");
  if(owner.isPlayer&&pipboyTransitionActive(*reinterpret_cast<void**>(0x1075B24)))return rejectAction("native: Pip-Boy UI handoff");
  bool visibleFirstBody=false;
@@ -644,7 +662,11 @@ bool eligible(binding::Owner owner,float& time,bool& armed){
  const bool directional=moveClip&&read<unsigned>(moveClip,0x44)&&weapon_motion::directionalMove(read<unsigned short>(anim,0x4E)&255);
  // Verified native idle channels; +128 is replay history, never pending idle.
  const auto idle=native_idle::read(anim);
- if(native_idle::blocking(idle)){
+ auto special=read<void*>(anim,0xFC);
+ lowerOnly=native_idle::movingUnderIdle(owner.isPlayer,actorGrounded&&!unsupportedAir,
+     read<unsigned short>(anim,0x4E)&255,directional,idle,reinterpret_cast<std::uintptr_t>(special),
+     read<unsigned short>(anim,0x5A)&255,special?read<unsigned>(special,0x44):0);
+ if(native_idle::blocking(idle)&&!lowerOnly){
   if(!owner.isPlayer&&strcmp(previousMode,"native: scripted action")){
    unsigned active=0;unsigned groups[8]{};
    for(unsigned slot=0;slot<8;slot++){auto clip=read<void*>(anim,0xE0+slot*4);if(clip&&read<unsigned>(clip,0x44)){active|=1u<<slot;groups[slot]=read<unsigned short>(anim,0x4C+slot*2)&255;}}
@@ -679,7 +701,7 @@ bool eligible(binding::Owner owner,float& time,bool& armed){
   }
  }
  time=read<float>(anim,0xD0);armed=call<bool>(proc,0x450)||call<bool>(proc,0x400);
- eligibilityReason=nativeRifleAirborne?"native: jump or landing continuity":read<unsigned char>(actor,0x140)?"procedural: wading locomotion":controller==0?"procedural: normal locomotion":"procedural: supported step transition";
+ eligibilityReason=lowerOnly?"procedural: NPC locomotion with native upper idle":nativeRifleAirborne?"native: jump or landing continuity":read<unsigned char>(actor,0x140)?"procedural: wading locomotion":controller==0?"procedural: normal locomotion":"procedural: supported step transition";
  return std::isfinite(time);
 }
 terrain::Ground sampleGround(void* cell,Vec3 ankle,Vec3 toe,Vec3 root,int side){
@@ -699,7 +721,9 @@ terrain::Ground sampleGround(void* cell,Vec3 ankle,Vec3 toe,Vec3 root,int side){
  }
  if(result.hit)terrainHits++;else terrainMisses++;return result;
 }
+TurnSteps playerTurnSteps{};
 void traceContacts(float time,Vec3 root,double yaw,const int* indices,const Vec3* raw,const Vec3* adjusted,bool armed){
+ if(!developmentCapture)return;
  if(!actorIsPlayer)return;
  if(time>=contactTraceTime&&time-contactTraceTime<.032f)return;contactTraceTime=time;
  if(!contactTrace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(!slash)return;
@@ -709,6 +733,7 @@ void traceContacts(float time,Vec3 root,double yaw,const int* indices,const Vec3
  fprintf(contactTrace,"{\"schema\":1,\"units\":\"meters\",\"space\":\"world Y-up negative-Z-forward\",\"tick\":%llu,\"time\":%.6f,\"session\":%u,\"sequence\":%u,\"armed\":%s,\"yaw\":%.7f,\"root\":",GetTickCount64(),time,session,latest.sequence,armed?"true":"false",yaw);vec(root);
  FILETIME utc{};GetSystemTimeAsFileTime(&utc);ULARGE_INTEGER stamp{};stamp.LowPart=utc.dwLowDateTime;stamp.HighPart=utc.dwHighDateTime;
  fprintf(contactTrace,",\"utcMs\":%llu",(stamp.QuadPart/10000ULL)-11644473600000ULL);
+ fprintf(contactTrace,",\"sourceContacts\":%u,\"turnStepWeight\":%.4f",(latest.flags>>3)&3u,playerTurnSteps.weight);
  fprintf(contactTrace,",\"pelvisOffset\":%.7f,\"feet\":[",terrainState.pelvisOffset);
  for(int side=0;side<2;side++){
   const auto& foot=terrainState.feet[side];fprintf(contactTrace,"%s{\"side\":\"%s\",\"stance\":%s,\"anchorHeight\":%.7f,\"surfaceHeight\":%.7f,\"offset\":%.7f,\"missingSeconds\":%.5f,\"anchorPosition\":",side?",":"",side?"right":"left",foot.stance?"true":"false",foot.anchor,foot.surface,terrainState.offsets[side],foot.missing);vec(foot.anchorPosition);
@@ -928,7 +953,7 @@ void applyMeleeWeight(const int* indices,double yaw,double time,bool reset=false
   aimChain(indices[j],indices[j+1],indices[j+2],solution.joint-arm.shoulder,solution.end-solution.joint);carryHand(indices[j+2],target.wrist[side]);
  }
  static FILE* trace=nullptr;static double traceTime=-1;
- if(actorIsPlayer&&logPath[0]&&(time<traceTime||time-traceTime>=.032)){
+ if(developmentCapture&&actorIsPlayer&&logPath[0]&&(time<traceTime||time-traceTime>=.032)){
   if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"melee-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,type,mode,impacts,pitch,yaw,roll,shift_x,shift_y,shift_z,landing_dip,group,phase,aiming\n",trace);}}
   if(trace){fprintf(trace,"%.6f,%u,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%.6f,%u\n",time,weaponFrame.type,unsigned(weaponFrame.mode),meleeWeight.impacts,meleeWeight.angles.x,meleeWeight.angles.y,meleeWeight.angles.z,response.offset.x,response.offset.y,response.offset.z,nativeRifleLanding.dip,weaponFrame.group,weaponFrame.phase,unsigned(weaponFrame.aiming));fflush(trace);}traceTime=time;
  }
@@ -1111,14 +1136,14 @@ void applyNativeRifle(const int* indices,double yaw,double time,bool reset=false
   carryHand(indices[j+2],target.wrist[side]);
  }
  static FILE* viewTrace=nullptr;static double viewTraceTime=-1;
- if(actorVisibleFirstPerson&&logPath[0]&&(time<viewTraceTime||time-viewTraceTime>=.1)){
+ if(developmentCapture&&actorVisibleFirstPerson&&logPath[0]&&(time<viewTraceTime||time-viewTraceTime>=.1)){
   if(!viewTrace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"body-weapon-view-%lu.csv",GetCurrentProcessId());_wfopen_s(&viewTrace,path,L"w");if(viewTrace)fputs("time,mode,camera_valid,camera_x,camera_y,camera_z,weapon_x,weapon_y,weapon_z\n",viewTrace);}}
   Transform camera{};const int gun=find("Weapon");
   const bool cameraValid=bodyViewCamera(camera);
   if(viewTrace&&gun>=0){const Vec3 c=cameraValid?position(camera):Vec3{},w=position(nodes[gun].node->world);fprintf(viewTrace,"%.6f,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",time,unsigned(in.mode),unsigned(cameraValid),c.x,c.y,c.z,w.x,w.y,w.z);fflush(viewTrace);}viewTraceTime=time;
  }
  static FILE* weightTrace=nullptr;static double lastWeightTrace=-1;
- if(actorIsPlayer&&logPath[0]&&(time<lastWeightTrace||time-lastWeightTrace>=.032)){
+ if(developmentCapture&&actorIsPlayer&&logPath[0]&&(time<lastWeightTrace||time-lastWeightTrace>=.032)){
   if(!weightTrace){
    wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');
    if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"native-longgun-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&weightTrace,path,L"w");
@@ -1206,7 +1231,7 @@ void applyPistolResponse(weapon_motion::Targets& target,const weapon_motion::Inp
   target.pole[side]=target.pole[side]+shift*.5;
  }
  static FILE* trace=nullptr;static double traceTime=-1;
- if(actorIsPlayer&&logPath[0]&&(in.time<traceTime||in.time-traceTime>=.032)){
+ if(developmentCapture&&actorIsPlayer&&logPath[0]&&(in.time<traceTime||in.time-traceTime>=.032)){
   if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"pistol-weight-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,mode,loaded,shots,step_dip,roll,sway,landing_dip,fall_distance,impact_speed,landings,grounded,load_pitch,load_yaw,load_roll,load_x,load_y,load_z\n",trace);}}
   if(trace){fprintf(trace,"%.6f,%u,%d,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",in.time,unsigned(in.mode),in.loaded,pistolRecoil.shots,pistolSway.dip*.65,roll,sway*.55,nativeRifleLanding.dip*.7,nativeRifleLanding.lastDistance,nativeRifleLanding.lastImpact,nativeRifleLanding.landings,unsigned(actorGrounded),pistolWeight.pitch,pistolWeight.yaw,pistolWeight.roll,weight.x,weight.y,weight.z);fflush(trace);}traceTime=in.time;
  }
@@ -1243,6 +1268,87 @@ void applyShoulderSupportPose(const int* indices,Quat heading,const weapon_suppo
   transform(h,wrist*inverse(runtime::rotation(nodes[h].node->world.rotation)),hand-position(nodes[h].node->world));
  }
 }
+const ArmedStride& holsteredRunMotion(bool relaxedFists, unsigned id, double time, Vec3 root) {
+    static ArmedStride movement;
+    if (!relaxedFists) { movement = {}; return movement; }
+    movement.update(id,nullptr,time,root,{},{});
+    return movement;
+}
+void accentFistRun(const int* indices, Quat heading, double time, double weight, Vec3 travel) {
+    static FistRunAccent accent;
+    if(weight<=.001){accent={};return;}
+    const auto pos=[&](int j){return position(nodes[indices[j]].node->world);};
+    travel.y=0;
+    const double speed=length(travel);
+    const double lead=speed>.02 ? dot(pos(7)-pos(15),travel)*(1./speed) : 0.;
+    accent.update(session,time,lead);
+    const double lean=-.095*weight;
+    const auto localTurn=[&](double pitch,double roll){
+        return heading * Quat{std::cos(pitch*.5),std::sin(pitch*.5),0,0}
+            * Quat{std::cos(roll*.5),0,0,std::sin(roll*.5)} * inverse(heading);
+    };
+    transform(indices[1],localTurn(lean*.65,0));
+    transform(indices[2],localTurn(lean*.35,0));
+    for(unsigned side=0;side<2;++side){
+        const int arm=side?18:10;
+        const Vec3 reach=rotate(inverse(heading),pos(arm+2)-pos(arm));
+        const double phase=std::clamp((-reach.z-.12)/.32,-1.,1.);
+        const double lift=std::clamp((pos(side?7:15).y-pos(side?15:7).y)/.18,-1.,1.);
+        const double pitch=(.24*phase+.06*lift)*weight*accent.gain[side];
+        const double roll=(side?1.:-1.)*(.055+.055*phase)*accent.gain[side]*weight;
+        transform(indices[arm],localTurn(pitch,roll));
+        transform(indices[arm+1],localTurn(.05*lift*weight,0));
+    }
+}
+// Apply after the weapon and look targets so both grips follow one chest rotation.
+void applyPlayerArmedStride(const int* indices, double yaw, double time) {
+    if (!actorIsPlayer) return;
+    static ArmedStride stride;
+    if (!actorGrounded || (!weaponFrame.drawn || weaponFrame.aiming ||
+        weaponFrame.mode != weapon_motion::Mode::relaxed ||
+        !(weapon_motion::gun(weaponFrame.type) || weapon_motion::melee(weaponFrame.type)))) {
+        stride = {};
+        return;
+    }
+    const auto pos = [&](int joint) { return position(nodes[indices[joint]].node->world); };
+    double bend = 0.;
+    unsigned supports = 0;
+    for (int hip : {5,13}) {
+        if (!(latest.flags & (hip == 5 ? 8u : 16u))) continue;
+        const double leg = length(pos(hip)-pos(hip+1)) + length(pos(hip+1)-pos(hip+2));
+        if (leg < .1) continue;
+        bend += std::clamp(1. - length(pos(hip)-pos(hip+2)) / leg, 0., .5);
+        ++supports;
+    }
+    stride.update(session, weaponFrame.form, time, currentBodyViewPosition, pos(7), pos(15),
+        supports ? bend/supports : -1.);
+    const Quat heading{std::cos(yaw*.5), 0, -std::sin(yaw*.5), 0};
+    if (std::abs(stride.swing) + std::abs(stride.lift) + std::abs(stride.nod) + std::abs(stride.chestY) < .0001) return;
+
+    const double viewGain = actorVisibleFirstPerson ? .45 : 1.;
+    const bool pistol = weapon_motion::sidearm(weaponFrame.type) && !nativeLongGun();
+    const double twist = (pistol ? .075 : .13) * stride.swing * viewGain;
+    const double bank = .045 * stride.lift * viewGain;
+    const Quat chest = heading * Quat{std::cos(twist*.5), 0, std::sin(twist*.5), 0}
+        * Quat{std::cos(bank*.5), 0, 0, std::sin(bank*.5)} * inverse(heading);
+    transform(indices[1], chest, {0,stride.chestY*viewGain,0});
+    // Let the neck carry part of the chest turn and nod about its own joint on each step.
+    const double pitch = stride.nod * (actorVisibleFirstPerson ? .35 : 1.);
+    const Quat nod = heading * Quat{std::cos(pitch*.5), std::sin(pitch*.5), 0, 0} * inverse(heading);
+    transform(indices[3], nod * blend(Quat{}, inverse(chest), actorVisibleFirstPerson ? .75 : .50));
+    for (int upper : {10,18}) {
+        const Vec3 hand = pos(upper+2);
+        const Vec3 axis = hand - pos(upper);
+        const double reach = length(axis);
+        if (reach < .04) continue;
+        const double halfAngle = (upper == 10 ? 1. : -1.) * .07 * stride.swing;
+        const Vec3 v = axis * (std::sin(halfAngle) / reach);
+        const Quat swivel{std::cos(halfAngle), v.x, v.y, v.z};
+        transform(indices[upper], swivel);
+        // Swivelling about shoulder-to-wrist moves the elbow while preserving grip position.
+        transform(indices[upper+2], inverse(swivel), hand - pos(upper+2));
+    }
+}
 void applyWeaponSupport(const int* indices,double yaw,double time){
  weapon_support::Input in{};in.bodyPosition=currentBodyViewPosition;in.heading={std::cos(yaw*.5),0,-std::sin(yaw*.5),0};in.time=time;
  in.weaponType=weaponFrame.type;in.compact=weaponFrame.type==3&&weapon_motion::nativeLongGun(weaponFrame.type,weaponFrame.reloadKind);
@@ -1256,7 +1362,7 @@ void applyWeaponSupport(const int* indices,double yaw,double time){
  in.feet={position(nodes[indices[7]].node->world),position(nodes[indices[15]].node->world)};in.feetValid=true;
  const auto output=weapon_support::update(shoulderSupport,in);if(output.active)applyShoulderSupportPose(indices,in.heading,output);
  static FILE* trace=nullptr;static double traced=-1;
- if(actorIsPlayer&&logPath[0]&&(time<traced||time-traced>=.05)){
+ if(developmentCapture&&actorIsPlayer&&logPath[0]&&(time<traced||time-traced>=.05)){
   if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"weapon-support-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("time,type,aiming,speed,left_drop,right_drop,fore_aft,roll,shots\n",trace);}}
   if(trace){fprintf(trace,"%.6f,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%u\n",time,in.weaponType,unsigned(in.aiming),output.measuredSpeed,output.leftShoulderDrop,output.rightShoulderDrop,output.spinePitch,output.spineRoll,shoulderSupportShots);fflush(trace);}traced=time;
  }
@@ -1598,12 +1704,13 @@ void applyWeapon(const int* indices,double yaw,double time){
    if(role==1&&magazineContact.valid)magazineError=length(position(nodes[indices[leftSupports(input)?20:12]].node->world)-(desired.position+rotate(desired.rotation,magazineContact.offset)));
   }
  }
- if(actorIsPlayer&&(time-weaponTraceTime>=.032||time<weaponTraceTime)){
+ if(developmentCapture&&actorIsPlayer&&(time-weaponTraceTime>=.032||time<weaponTraceTime)){
   if(!weaponTrace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"weapon-motion-%lu.csv",GetCurrentProcessId());_wfopen_s(&weaponTrace,path,L"w");if(weaponTrace)fputs("time,type,group,mode,phase,pitch,endpoint_error,left_x,left_y,left_z,right_x,right_y,right_z,magazine_weight,magazine_error,bolt_weight,bolt_error,bolt_calibrated,independent_weapon_frame,loader_weight,loader_error,loader_calibrated,loader_released\n",weaponTrace);}}
   if(weaponTrace){fprintf(weaponTrace,"%.6f,%u,%u,%u,%.6f,%.6f,%.6f",time,weaponFrame.type,weaponFrame.group,unsigned(weaponFrame.mode),weaponFrame.phase,weaponFrame.pitch,error);for(int hand:{12,20}){const auto p=position(nodes[indices[hand]].node->world);fprintf(weaponTrace,",%.6f,%.6f,%.6f",p.x,p.y,p.z);}fprintf(weaponTrace,",%.6f,%.6f,%.6f,%.6f,%u,%u,%.6f,%.6f,%u,%u\n",magazineWeight,magazineError,boltWeight,boltError,unsigned(boltContact.valid),unsigned(target.primaryFrame),loaderWeight,loaderError,unsigned(loaderContact.valid),unsigned(loaderRelease.released));fflush(weaponTrace);}weaponTraceTime=time;
  }
 }
 void traceNpcPose(float time,Vec3 root,float yaw,bool parentComplete=false){
+ if(!developmentCapture)return;
  if(deferredImpactParent&&count&&nodes[0].node->parent==deferredImpactParent)return;
  const bool reacting=length(bodyHits.joints[0].value)>.002||length(bodyHits.joints[1].value)>.002;
  if(actorIsPlayer||GetTickCount64()-npcPoseTraceTick<(reacting?33u:500u))return;npcPoseTraceTick=GetTickCount64();
@@ -1644,7 +1751,8 @@ void after(Object* node,binding::Owner owner){
 #endif
  float time=0;bool armed=false;
  if(faulted||!enabled){bodyHits={};headAimTime=-1;reportMode("disabled: F8 or adapter fault");resetPending=true;return;}
- const bool locomotionEligible=eligible(owner,time,armed);
+ bool lowerOnly=false;
+ const bool locomotionEligible=eligible(owner,time,armed,lowerOnly);
  const bool nativeImpactOnly=!locomotionEligible&&hit_response::nativeAction(eligibilityReason);
  if(!locomotionEligible){
   resetPending=true;headAimTime=-1;
@@ -1669,7 +1777,7 @@ void after(Object* node,binding::Owner owner){
  // A same-address skeleton can survive loading another save. A new helper
  // session alone does not invalidate the anatomical frame captured from it.
  if(lastTime>=0&&time<lastTime)invalidateCanonical();
- if(locomotionEligible){transitionSource=nativeRifleAirborne?PoseSource::nativeAir:PoseSource::nativeWait;transitionTime=time;transitionProtectUpper=armed||weaponFrame.drawn||actorVisibleFirstPerson;}
+ if(locomotionEligible){transitionSource=nativeRifleAirborne?PoseSource::nativeAir:PoseSource::nativeWait;transitionTime=time;transitionProtectUpper=lowerOnly||armed||weaponFrame.drawn||actorVisibleFirstPerson;}
  if(locomotionEligible&&!nativeRifleAirborne&&!canonicalReady(time,root,yaw,indices)){
   reportMode("native: settling initial skeleton calibration");finishPoseTransition();commitPose();return;
  }
@@ -1734,8 +1842,11 @@ const double impactClock=double(GetTickCount64())*.001;
  const bool weaponOverlay=!nativeRifle&&weaponBank.ready&&(weaponGrip.valid||relaxedPistol)&&supportedWeaponAction&&weapon_motion::gun(weaponFrame.type)&&(weaponFrame.mode!=weapon_motion::Mode::none||weaponFilter.valid);
  const bool nativeMelee=weapon_motion::melee(weaponFrame.type)&&(weaponFrame.drawn||weaponFrame.mode==weapon_motion::Mode::equip||weaponFrame.mode==weapon_motion::Mode::holster);
  const bool walkingMelee=weapon_motion::walkingMelee(weaponFrame.type,weaponFrame.drawn,weaponFrame.aiming,weaponFrame.mode);
- const bool nativeUpper=(armed||nativeRifle||nativeMelee)&&!weaponOverlay&&!walkingMelee;
+ const bool nativeUpper=lowerOnly||((armed||nativeRifle||nativeMelee)&&!weaponOverlay&&!walkingMelee);
 
+ const auto* fistMotion=owner.isPlayer ? &holsteredRunMotion(weaponFrame.fistCarry && actorGrounded,session,time,root) : nullptr;
+ const double fistRun=fistMotion ? fistMotion->runWeight : 0.;
+ const bool gaitUpper=!nativeUpper || fistRun>.001;
  const int route=int(weaponOverlay)|(int(nativeUpper)<<1)|(int(walkingMelee)<<2);
  if(reportedForm!=weaponFrame.form||reportedOverlay!=route){
   char message[448];sprintf_s(message,"Weapon routing: form=%08X type=%u reload=%u overlay=%u grip=%u bank=%u mechanical=%u native_rifle=%u native_upper=%u walking_melee=%u mode=%u group=%u phase=%.4f aiming=%u drawn=%u",weaponFrame.formId,weaponFrame.type,weaponFrame.reloadKind,unsigned(weaponOverlay),unsigned(weaponGrip.valid),unsigned(weaponFamilyBank(weaponFrame.type,weaponFrame.reloadKind).ready),unsigned(handling.mechanical),unsigned(nativeRifle),unsigned(nativeUpper),unsigned(walkingMelee),unsigned(weaponFrame.mode),weaponFrame.group,weaponFrame.phase,unsigned(weaponFrame.aiming),unsigned(weaponFrame.drawn));log(message);
@@ -1751,7 +1862,9 @@ const double impactClock=double(GetTickCount64())*.001;
  }
  if(GetTickCount64()-received>150)stale++;
  transitionSource=PoseSource::proceduralGround;
- const double angle=-(yaw-latest.yaw);Quat turn{std::cos(angle*.5),0,std::sin(angle*.5),0};
+ static TurnResponse playerTurn;
+ const double lead=owner.isPlayer ? playerTurn.update(session,time,yaw) : 0.;
+ const double angle=-(yaw-latest.yaw+lead);Quat turn{std::cos(angle*.5),0,std::sin(angle*.5),0};
  Vec3 desired[21];for(unsigned i=0;i<21;i++)desired[i]=root+rotate(turn,{latest.points[i][0],latest.points[i][1],latest.points[i][2]});
  // Retain the game's foot length when locating the toe sample. A source
  // toe point is only a direction, not a valid Fallout contact position.
@@ -1765,6 +1878,10 @@ const double impactClock=double(GetTickCount64())*.001;
  bool planted[2]={bool(latest.flags&8),bool(latest.flags&16)};
  const double legReach[2]={length(at(6)-at(5))+length(at(7)-at(6)),length(at(14)-at(13))+length(at(15)-at(14))};
  contact::apply(worldContacts,desired,planted,legReach,contactDt,contactReset,double((latest.flags>>8)&255u)/255.);
+ if(owner.isPlayer){
+  playerTurnSteps.update(session,time,root,yaw,actorGrounded&&groundAvailable,(latest.flags>>3)&3u,desired,legReach);
+  playerTurnSteps.apply(desired,planted);
+ }
  contactTime=time;contactSession=session;
  const double flightLift=double((latest.flags>>16)&255u)/1000.;
  Quat footTargets[2];
@@ -1818,11 +1935,16 @@ const double impactClock=double(GetTickCount64())*.001;
  const Vec3 translation=desired[0]-at(0);if(length(translation)>.7){transitionSource=PoseSource::nativeWait;resetPending=true;applyBodyHits(indices,yaw,impactClock);commitPose();return;}
  translateBodyToPelvis(indices[0],desired[0]);
  const bool neutralMelee=neutralMeleeTorso(walkingMelee,nativeUpper,latest.flags);
- if(!nativeUpper){
+ constexpr int upperJoints[]={1,2,3,4,9,10,11,12,17,18,19,20};
+ Quat guard[21]{};
+ const bool blendingGuard=fistRun>.001 && fistRun<.999;
+ if(blendingGuard)for(int j:upperJoints)guard[j]=runtime::rotation(nodes[indices[j]].node->world.rotation);
+ if(gaitUpper){
   // Pelvis and Spine are sibling branches in Fallout. Apply pelvis orientation
   // at their shared root, then counter-rotate the spine from the source pose.
   // Rotating only Pelvis shears the skin across the waist between the branches.
-  transform((latest.flags&32u)?0:indices[0],swing(at(13)-at(5),desired[13]-desired[5]));
+  const auto hipTurn=swing(at(13)-at(5),desired[13]-desired[5]);
+  transform((latest.flags&32u)?0:indices[0],blendingGuard?blend({},hipTurn,fistRun):hipTurn);
   // LAFAN: rotate the shared branch about the pelvis rather than letting its
   // off-center root pivot translate the torso and produce a sudden chest drop.
   if(latest.flags&64u)translateBodyToPelvis(indices[0],desired[0]);
@@ -1871,7 +1993,7 @@ const double impactClock=double(GetTickCount64())*.001;
   }else aim(indices[start+2],indices[start+3],desired[start+3]-desired[start+2]);
   maximumError=std::max(maximumError,length(at(start+2)-desired[start+2]));
  }
- if(!nativeUpper)for(int start:{10,18}){
+ if(gaitUpper)for(int start:{10,18}){
   if(latest.flags&32u){
    // CMU has different clavicle rest geometry. Transfer its small shoulder
    // motion relative to a horizontal reference, preserving Fallout's rest slope.
@@ -1889,15 +2011,26 @@ const double impactClock=double(GetTickCount64())*.001;
   }else aim(indices[start-1],indices[start],desired[start]-desired[start-1]);
   aimChain(indices[start],indices[start+1],indices[start+2],desired[start+1]-desired[start],desired[start+2]-desired[start+1]);
  }
- transitionPlanted[0]=planted[0];transitionPlanted[1]=planted[1];finishPoseTransition();applyWeaponSupport(indices,yaw,time);
- if(walkingMelee)applyWalkingMeleeGrip(indices);
- else if(weapon_motion::melee(weaponFrame.type))applyMeleeWeight(indices,yaw,time);
- else if(nativeRifle)applyNativeRifle(indices,yaw,time);
- else if(weaponOverlay)applyWeapon(indices,yaw,time);
-
- const bool nativeOneHandAction=weaponFrame.type==1&&nativeMelee&&!walkingMelee;
- applyUpperRelease(indices,nativeRifle||nativeOneHandAction,nativeUpper&&!nativeRifle&&!nativeOneHandAction,time);
- applyWeaponHead(indices,yaw,time);
+ // Both hands follow the same solved shoulders and elbows as holstered locomotion.
+ // Capture the targets first: rotating a parent also moves its descendants.
+ if(blendingGuard){
+  Quat target[21]{};
+  for(int j:upperJoints)target[j]=blend(guard[j],runtime::rotation(nodes[indices[j]].node->world.rotation),fistRun);
+  for(int j:upperJoints)transform(indices[j],target[j]*inverse(runtime::rotation(nodes[indices[j]].node->world.rotation)));
+ }
+ transitionPlanted[0]=planted[0];transitionPlanted[1]=planted[1];finishPoseTransition();
+ if(!lowerOnly){
+  applyWeaponSupport(indices,yaw,time);
+  if(walkingMelee)applyWalkingMeleeGrip(indices);
+  else if(weapon_motion::melee(weaponFrame.type))applyMeleeWeight(indices,yaw,time);
+  else if(nativeRifle)applyNativeRifle(indices,yaw,time);
+  else if(weaponOverlay)applyWeapon(indices,yaw,time);
+  const bool nativeOneHandAction=weaponFrame.type==1&&nativeMelee&&!walkingMelee;
+  applyUpperRelease(indices,nativeRifle||nativeOneHandAction,nativeUpper&&!nativeRifle&&!nativeOneHandAction,time);
+  if(fistMotion)accentFistRun(indices,{std::cos(yaw*.5),0,-std::sin(yaw*.5),0},time,fistRun,fistMotion->velocity);
+  applyWeaponHead(indices,yaw,time);
+  applyPlayerArmedStride(indices,yaw,time);
+ }
  applyBodyHits(indices,yaw,impactClock);
  #ifdef FPA_ATTACHMENT_SETTLE_REVIEW
  settleNativeRifleAttachment(time);
@@ -1908,7 +2041,7 @@ const double impactClock=double(GetTickCount64())*.001;
  traceContacts(time,root,yaw,indices,rawDesired,desired,armed);
  traceNpcPose(time,root,yaw);
  applied++;
- if(actorIsPlayer&&(time-traceTime>=.032f||time<traceTime)){
+ if(developmentCapture&&actorIsPlayer&&(time-traceTime>=.032f||time<traceTime)){
   if(!trace){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"mesquida-motion-%lu.csv",GetCurrentProcessId());_wfopen_s(&trace,path,L"w");if(trace)fputs("tick,time,sequence,age_ms,root_x,root_y,root_z,yaw,hip_x,hip_y,hip_z,left_knee_x,left_knee_y,left_knee_z,left_foot_x,left_foot_y,left_foot_z,right_knee_x,right_knee_y,right_knee_z,right_foot_x,right_foot_y,right_foot_z\n",trace);}}
   if(trace){fprintf(trace,"%llu,%.6f,%u,%llu,%.6f,%.6f,%.6f,%.6f",GetTickCount64(),time,latest.sequence,GetTickCount64()-received,root.x,root.y,root.z,double(yaw));for(int i:{0,6,7,14,15}){auto p=at(i)-root;fprintf(trace,",%.6f,%.6f,%.6f",p.x,p.y,p.z);}fputc('\n',trace);fflush(trace);}traceTime=time;
  }
@@ -1991,7 +2124,7 @@ void finishNpcImpact(Object* parent,const binding::Owner& owner){
  for(unsigned i=0;i<count;i++)if(!valid(nodes[i].node->world)){rollbackGuarded();faulted=true;return;}
  commitPose();
  static FILE* output=nullptr;
- if(logPath[0]&&length(bodyHits.joints[0].value)>.002){
+ if(developmentCapture&&logPath[0]&&length(bodyHits.joints[0].value)>.002){
   if(!output){wchar_t path[MAX_PATH]{};wcscpy_s(path,logPath);auto slash=wcsrchr(path,L'\\');if(slash){swprintf_s(slash+1,MAX_PATH-size_t(slash+1-path),L"npc-impact-final-%lu.csv",GetCurrentProcessId());_wfopen_s(&output,path,L"w");if(output)fputs("tick,actor,events,native_overlay,solver_chest_rad,applied_chest_rad,head_shift_m\n",output);}}
   if(output){const auto delta=runtime::rotation(nodes[indices[1]].node->world.rotation)*inverse(chestBefore);fprintf(output,"%llu,%08X,%u,%u,%.6f,%.6f,%.6f\n",GetTickCount64(),actorFormId,bodyHits.events,unsigned(npcImpactNativeOverlay),length(bodyHits.joints[0].value),2*std::acos(std::clamp(std::abs(delta.w),0.,1.)),length(position(nodes[indices[4]].node->world)-headBefore));fflush(output);}
  }
@@ -2113,7 +2246,7 @@ void dispatch(int slot,Object* node,UpdateData* data,unsigned flags){
    binding::Owner refreshed{};auto found=actorContexts.find(owner.formId);
    if(binding::findOwner(node,refreshed)&&refreshed.actor==owner.actor&&refreshed.loadedRoot==owner.loadedRoot&&refreshed.cell==owner.cell&&found!=actorContexts.end()){
     auto* context=found->second.get();actorIsPlayer=false;actorFormId=owner.formId;
-    context->exchange();finishNpcImpactGuarded(node,refreshed);npc_capture::final(node,refreshed);context->exchange();actorIsPlayer=true;actorFormId=0;
+    context->exchange();finishNpcImpactGuarded(node,refreshed);if(developmentCapture)npc_capture::final(node,refreshed);context->exchange();actorIsPlayer=true;actorFormId=0;
    }
    busy.clear(std::memory_order_release);return;
   }
@@ -2133,7 +2266,7 @@ void dispatch(int slot,Object* node,UpdateData* data,unsigned flags){
    actorIsPlayer=owner.isPlayer;actorFormId=owner.formId;endpoint.sin_port=htons(owner.isPlayer?5182:5183);
    context->exchange();currentBoundRoot=static_cast<Object*>(owner.loadedRoot);
 #ifdef FPA_WEAPON_GAME_TRIAL
-   if(owner.isPlayer)movement::testControlTick();
+   if(developmentCapture&&owner.isPlayer)movement::testControlTick();
 #endif
    beforeGuarded(node);previous[slot](node,data,flags);
    binding::Owner refreshed{};
@@ -2142,10 +2275,12 @@ void dispatch(int slot,Object* node,UpdateData* data,unsigned flags){
 #ifdef FPA_WEAPON_GAME_TRIAL
     if(!refreshed.isPlayer)movement::observeNpc(refreshed);
 #endif
-    npc_capture::native(node,refreshed);player_start_capture::before(node,refreshed);afterGuarded(node,refreshed);player_start_capture::after(node,refreshed);
+    if(developmentCapture){npc_capture::native(node,refreshed);player_start_capture::before(node,refreshed);}
+    afterGuarded(node,refreshed);
+    if(developmentCapture)player_start_capture::after(node,refreshed);
    }
    else {count=0;resetPending=true;}
-   if(owner.isPlayer){const unsigned flags=(sameOwner?4u:0u)|(enabled?1u:0u)|(faulted?2u:0u);playerPoseDiagnosticState.store((GetTickCount64()<<3)|flags,std::memory_order_release);}
+   if(developmentCapture&&owner.isPlayer){const unsigned flags=(sameOwner?4u:0u)|(enabled?1u:0u)|(faulted?2u:0u);playerPoseDiagnosticState.store((GetTickCount64()<<3)|flags,std::memory_order_release);}
    context->exchange();actorIsPlayer=true;actorFormId=0;
   }else previous[slot](node,data,flags);
  }
@@ -2158,11 +2293,13 @@ void __fastcall rigid(Object* n,void*,UpdateData* d,unsigned f){dispatch(2,n,d,f
 bool compatible(const FOSEInterface* f){return f&&!f->isEditor&&f->foseVersion>=PACKED_FOSE_VERSION&&f->runtimeVersion==FALLOUT_VERSION_1_7;}
 }
 extern "C" __declspec(dllexport) bool FOSEPlugin_Query(const FOSEInterface* f,PluginInfo* info) noexcept {if(!info)return false;info->infoVersion=PluginInfo::kInfoVersion;info->name="FalloutMesquida";info->version=1;return compatible(f);}
+#ifndef FPA_DISTRIBUTION
 extern "C" __declspec(dllexport) void __cdecl FPA_GetPlayerPoseDiagnostic(unsigned* flags,unsigned long long* tick) noexcept {
  const auto state=playerPoseDiagnosticState.load(std::memory_order_acquire);
  if(flags)*flags=unsigned(state&7u);
  if(tick)*tick=state>>3;
 }
+#endif
 extern "C" __declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* f) noexcept {
  if(!compatible(f))return false;
  if(!GetEnvironmentVariableW(L"LOCALAPPDATA",logPath,MAX_PATH)||wcslen(logPath)>MAX_PATH-80)return false;
@@ -2184,7 +2321,7 @@ extern "C" __declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* f) no
  log(weaponBank.ready?"Licensed weapon bank loaded; grip-constrained overlay available":"Weapon bank absent; accepted HOLD behavior unchanged");
 #ifdef FPA_WEAPON_GAME_TRIAL
  weapon_motion::reviewMechanics=true;
- log("LOCAL WEAPON PLAYTEST: experimental preview families enabled");
+ if(developmentCapture)log("LOCAL WEAPON PLAYTEST: experimental preview families enabled");
 
 #endif
  groundAvailable=world_ground_query::configure();log(groundAvailable?"Terrain: static world rays enabled for feet and pelvis":"Terrain: world rays unavailable; flat procedural gait retained");
@@ -2199,10 +2336,11 @@ extern "C" __declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* f) no
  DWORD unused;VirtualProtect(table+41,12,old,&unused);
 #ifdef FPA_WEAPON_GAME_TRIAL
  log(movement::install()?"Player classic ground movement enabled":"Player movement hook unavailable");
+ first_person::configure();
  log(player_view::configure()?"First-person velocity camera configured":"First-person camera unavailable");
  hit_events::setMeleeEnabled(true);
  log(hit_events::install()?"Bullet, beam and melee delivered-hit reactions enabled":"Melee hit hook unavailable; movement inertia remains enabled");
 #endif
  surfaceConfigure(f);
- log("Installed Mesquida human adapter (player 5182, NPC 5183); waiting for local helper; F8 toggles");return true;
+ log("Installed Mesquida human adapter (player 5182, NPC 5183); waiting for local helper; F8 toggles");startupComplete=true;return true;
 }

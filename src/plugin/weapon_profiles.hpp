@@ -9,17 +9,17 @@ struct Profile {Family family;bool reload;bool mechanical;const char* label;};
 // master. A rifle-shaped object is not evidence of a detachable magazine.
 inline Profile profile(unsigned type,unsigned reload){
 #ifdef FPA_WEAPON_REVIEW
- if(reviewMechanics&&type==9&&reload==0)return {Family::energyRifle,true,true,"OFFLINE ONLY: Fat Man mechanism review"};
- if(reviewMechanics&&type==9&&reload==4)return {Family::energyRifle,true,true,"OFFLINE ONLY: missile launcher mechanism review"};
- if(reviewMechanics&&type==3&&(reload==4||reload==10))return {Family::revolver,true,true,"OFFLINE ONLY: revolver hinges; loader pending"};
- if(reviewMechanics&&type==4&&(reload==7||reload==9))return {Family::energyRifle,true,true,"OFFLINE ONLY: removable energy pistol cell review"};
- if(reviewMechanics&&type==4&&reload==8)return {Family::energyRifle,true,true,"OFFLINE ONLY: Mesmetron battery bay review"};
- if(reviewMechanics&&type==4&&reload==5)return {Family::energyRifle,true,true,"OFFLINE ONLY: hinged laser pistol cell review"};
- if(reviewMechanics&&type==6&&reload==1)return {Family::energyRifle,true,true,"OFFLINE ONLY: plasma rifle harness review"};
- if(reviewMechanics&&type==7&&reload==1)return {Family::energyRifle,true,true,"OFFLINE ONLY: laser rifle cell review"};
- if(reviewMechanics&&type==5&&reload==3)return {Family::rifle,true,true,"OFFLINE ONLY: combat shotgun drum review"};
- if(reviewMechanics&&type==8&&reload==2)return {Family::heavyRight,true,true,"OFFLINE ONLY: gatling laser right-hand cell review"};
- if(reviewMechanics&&type==8&&reload==4)return {Family::minigun,true,true,"OFFLINE ONLY: minigun mechanics review"};
+ if(reviewMechanics&&type==9&&reload==0)return {Family::energyRifle,true,true,"Fat Man mechanism"};
+ if(reviewMechanics&&type==9&&reload==4)return {Family::energyRifle,true,true,"missile launcher mechanism"};
+ if(reviewMechanics&&type==3&&(reload==4||reload==10))return {Family::revolver,true,true,"revolver hinges"};
+ if(reviewMechanics&&type==4&&(reload==7||reload==9))return {Family::energyRifle,true,true,"removable energy pistol cell"};
+ if(reviewMechanics&&type==4&&reload==8)return {Family::energyRifle,true,true,"Mesmetron battery bay"};
+ if(reviewMechanics&&type==4&&reload==5)return {Family::energyRifle,true,true,"hinged laser pistol cell"};
+ if(reviewMechanics&&type==6&&reload==1)return {Family::energyRifle,true,true,"plasma rifle harness"};
+ if(reviewMechanics&&type==7&&reload==1)return {Family::energyRifle,true,true,"laser rifle cell"};
+ if(reviewMechanics&&type==5&&reload==3)return {Family::rifle,true,true,"combat shotgun drum"};
+ if(reviewMechanics&&type==8&&reload==2)return {Family::heavyRight,true,true,"gatling laser right-hand cell"};
+ if(reviewMechanics&&type==8&&reload==4)return {Family::minigun,true,true,"minigun mechanics"};
 #endif
  if(type==3){
   if(reload==4||reload==10)return {Family::revolver,false,false,"revolver: speedloader contact pending"};

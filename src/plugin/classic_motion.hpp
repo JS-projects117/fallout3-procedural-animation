@@ -22,16 +22,18 @@ struct View {
   if(!finite(velocity)||dt<=0||dt>.1){*this={};return;}
   filteredVelocity=filteredVelocity+(velocity-filteredVelocity)*(1-std::exp(-18*dt));velocity=filteredVelocity;
   const double speed=std::hypot(velocity.x,velocity.z),blend=1-std::exp(-12*dt),aimScale=aiming?.15:1.;
-  const double wanted=grounded?std::clamp(speed/3.,0.,1.)*aimScale:0;
+  const double wanted=grounded?(std::clamp(speed/3.,0.,1.) + .55*std::clamp((speed-3.)/2.8,0.,1.))*aimScale:0;
   amplitude+=(wanted-amplitude)*blend;
   // phase is a full left/right stride; vertical bob occurs twice per stride.
-  if(grounded&&speed>.05)phase=std::fmod(phase+dt*(.65+std::min(speed,4.)*.13)*6.283185307179586,6.283185307179586);
+  if(grounded&&speed>.05)phase=std::fmod(phase+dt*(.65+std::min(speed,5.8)*.13)*6.283185307179586,6.283185307179586);
   const double lateral=velocity.x*std::cos(yaw)+velocity.z*std::sin(yaw);
-  const double wantedRoll=grounded?-std::clamp(lateral/3.,-1.,1.)*rollRadians*aimScale:0.;
+  const double foreSpeed=velocity.x*std::sin(yaw)-velocity.z*std::cos(yaw);
+  const double strideLean=.36*std::sin(phase)*amplitude*foreSpeed/std::max(.1,speed);
+  const double wantedRoll=grounded?(strideLean-std::clamp(lateral/3.,-1.,1.)*aimScale)*rollRadians:0.;
   roll+=(wantedRoll-roll)*blend;
   const auto accel=(velocity-previousVelocity)*(1/dt);previousVelocity=velocity;
   const double forward=accel.x*std::sin(yaw)-accel.z*std::cos(yaw);
-  shift+=(std::clamp(-forward*.0005,-.008,.008)*aimScale-shift)*blend;
+  shift+=(std::clamp(-forward*.0005,-.008,.008)*aimScale + .32*bobMetres*amplitude*std::cos(2*phase)*foreSpeed/std::max(.1,speed)-shift)*blend;
   bob=std::sin(phase*2)*bobMetres*amplitude;side=std::sin(phase)*sideMetres*amplitude;
  }
 };

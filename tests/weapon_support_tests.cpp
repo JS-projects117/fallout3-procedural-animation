@@ -1,4 +1,5 @@
 #include "../src/plugin/weapon_support.hpp"
+#include "../src/plugin/armed_stride.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -28,6 +29,41 @@ std::array<ShotSample,10> alignedShots(unsigned fps) {
 }
 int main() {
  for(unsigned fps:{30u,60u,120u}) {
+  FistRunAccent accent;
+  for(unsigned n=0;n<=2*fps;++n){
+   const double t=double(n)/fps;
+   accent.update(1,t,.35*std::sin(t*6.283185307179586));
+   for(double gain:accent.gain)check(gain>=.72 && gain<=1.28,"fist swing accents remain bounded");
+  }
+  check(accent.step==4 && accent.gain[0]!=accent.gain[1],"two strides create four asymmetric step accents at each frame rate");
+  auto step=accent.step;accent.update(1,2.,.35);
+  check(accent.step==step,"duplicate skeleton update cannot trigger a second accent");
+  ArmedStride stride;
+  for(unsigned n=0;n<=fps;++n)
+   stride.update(1,&stride,double(n)/fps,{0,0,-3.5*n/fps},{-.1,.15,-.4},{.1,0,.4});
+  check(stride.runWeight>.999,"steady running selects the full holstered gait");
+  check(stride.swing>.95 && stride.lift>.6,"running uses lead foot and opposite shoulder");
+  for(unsigned n=1;n<=fps;++n)
+   stride.update(1,&stride,1.+double(n)/fps,{0,0,-3.5*(1.+double(n)/fps)},{-.1,0,.4},{.1,.15,-.4});
+  check(stride.swing<-.95 && stride.lift<-.6,"switching feet reverses upper body motion");
+  for(unsigned n=1;n<=fps;++n)
+   stride.update(1,&stride,2.+double(n)/fps,{0,0,-7},{-.1,.15,-.4},{.1,0,.4});
+  check(stride.runWeight<.0001 && std::abs(stride.swing)+std::abs(stride.lift)<.0001,"stationary foot motion cannot sustain armed stride");
+  ArmedStride head;
+  unsigned dips=0; bool dipping=false;
+  double low=0.,high=0.;
+  for(unsigned n=0;n<4*fps;++n){
+   const double t=double(n)/fps;
+   head.update(2,&head,t,{0,0,-4*t},{-.1,0,-.2},{.1,0,.2}, .10 + .065*std::cos(12.566370614359*t));
+   if(n<2*fps){dipping=head.nod<-.015 || (dipping && head.nod<=.015);continue;}
+   low=std::min(low,head.nod);high=std::max(high,head.nod);
+   if(head.nod<-.015 && !dipping){++dips;dipping=true;}
+   if(head.nod>.015)dipping=false;
+  }
+  check(dips==4 && low<-.018 && high>.018,"head dips and recovers on each footfall at running speed");
+  for(unsigned n=0;n<fps;++n)
+   head.update(2,&head,4.+double(n)/fps,{0,0,-16},{-.1,0,0},{.1,0,0});
+  check(std::abs(head.nod)<.0001,"head settles after the runner stops");
   auto idle=steady(fps,{}),slow=steady(fps,{0,0,-1}),fast=steady(fps,{0,0,-4});
   check(fast.leftShoulderDrop>slow.leftShoulderDrop&&slow.leftShoulderDrop>idle.leftShoulderDrop,"support scales with measured speed");
   for(Vec3 direction:{Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,0,1}}) {

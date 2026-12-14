@@ -2,7 +2,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include "first_person_runtime.hpp"
+#include "development_capture.hpp"
 #include "probe_math.hpp"
+#include "weapon_overlay.hpp"
 #include "fpa/locomotion.hpp"
 #include <algorithm>
 #include <atomic>
@@ -30,6 +32,7 @@ std::atomic<bool> enabled{true},resetRequested{false};
 bool configured=true,ready=false,faulted=false,haveMotion=false;
 bool excluded[256]{};
 VecSpring angles{},translation{};
+weapon_motion::NativeRifleSway carry{};
 Vec3 previousPosition{},previousVelocity{};
 double previousYaw{},previousPitch{};
 float previousTime{-1};
@@ -61,7 +64,7 @@ void report(const char* message) {
     FILE* f=nullptr;if(!*logPath||_wfopen_s(&f,logPath,L"a")||!f)return;
     fprintf(f,"tick=%llu pid=%lu %s\n",GetTickCount64(),GetCurrentProcessId(),message);fclose(f);
 }
-void resetMotion() {angles={};translation={};haveMotion=false;previousVelocity={};previousTime=-1;}
+void resetMotion() {angles={};translation={};carry={};haveMotion=false;previousVelocity={};previousTime=-1;}
 bool owned(Object* object,Object* root) {
     for(unsigned depth=0;object&&depth<64;++depth,object=object->parent)if(object==root)return true;
     return false;
@@ -136,11 +139,25 @@ bool eligible(float& animationTime) {
     if(!std::isfinite(animationTime)){reason="invalid animation time";return false;}
     reason="active";return true;
 }
-void apply(Object* object) {
+void apply(Object* object,bool gunMotion,double phase,double amplitude,double headBob) {
     ++calls;
     if(resetRequested.exchange(false,std::memory_order_relaxed))resetMotion();
     float time=-1;
     if(!eligible(time)){resetMotion();return;}
+    double responseRate=1.;
+    if(gunMotion) {
+        auto process=read<void*>(player(),0x60);
+        auto entry=call<void*>(process,0x148);
+        auto form=entry?read<void*>(entry,8):nullptr;
+        auto ui=*reinterpret_cast<void**>(0x1075B24);
+        if(!form||read<unsigned char>(form,4)!=0x28||!weapon_motion::gun(read<unsigned char>(form,0xF4))
+            ||!call<bool>(process,0x450)||(ui&&read<unsigned char>(ui,0x4BC))) {
+            resetMotion();reason="no active gun";return;
+        }
+        // FOSE 1.2: TESObjectWEAP::weight at 0x8C, TESWeightForm::weight at +4.
+        const double weight=read<float>(form,0x90);
+        if(std::isfinite(weight))responseRate=1./(1.+.14*std::clamp((weight-2.)/18.,0.,1.));
+    }
     if(!collect(object,-1,0)){count=0;resetMotion();reason="unsupported first-person graph";return;}
     int left=find("Bip01 L Clavicle"),right=find("Bip01 R Clavicle"),weapon=find("Weapon");
     if(left<0)left=find("Bip01 L UpperArm");
@@ -158,22 +175,53 @@ void apply(Object* object) {
         resetMotion();reason="invalid or paused motion";return;
     }
     bool advance=time!=previousTime;
-    if(!haveMotion||time<previousTime||length(current-previousPosition)>1.5) {
+    if(!haveMotion||time-previousTime>.2||time<previousTime||length(current-previousPosition)>1.5) {
         resetMotion();previousPosition=current;previousYaw=yaw;previousPitch=pitch;previousTime=time;haveMotion=true;advance=false;
     }
+    const double angleLimit=gunMotion?.09:maxAngle,shiftLimit=gunMotion?.044:maxShift;
     if(advance) {
+        dt=std::clamp(double(time-previousTime),.00001,.1);
         Vec3 velocity=(current-previousPosition)*(1/dt);
         Vec3 acceleration=bounded((velocity-previousVelocity)*(1/dt),30.);
         double yawRate=std::remainder(yaw-previousYaw,6.283185307179586)/dt;
         double pitchRate=std::remainder(pitch-previousPitch,6.283185307179586)/dt;
-        spring(angles,bounded(Vec3{pitchRate*.008,yawRate*.008,0},maxAngle),22.,dt);
-        spring(translation,bounded(acceleration*(-.0003),maxShift),18.,dt);
+        Vec3 turnTarget{pitchRate*.008,yawRate*.008,0};
+        if(gunMotion) {
+            // Map measured angular velocity to lag without abruptly flattening fast turns.
+            const double turnSpeed=std::hypot(pitchRate,yawRate);
+            const double lag=angleLimit*std::tanh(.036*turnSpeed/angleLimit);
+            turnTarget=turnSpeed>0?Vec3{pitchRate,yawRate,0}*(lag/turnSpeed):Vec3{};
+        }
+        // Positive game pitch looks down. Lag lifts the muzzle about the right axis.
+        spring(angles,bounded(turnTarget,angleLimit),22.*responseRate,dt);
+        Vec3 target=acceleration*(gunMotion?-.0007:-.0003);
+        if(gunMotion) {
+            const Vec3 right{std::cos(yaw),0,std::sin(yaw)},forward{std::sin(yaw),0,-std::cos(yaw)};
+            carry.amount=std::min(amplitude,1.35);
+            carry.stepResponse(std::sin(phase),weapon_motion::Mode::relaxed,dt*responseRate);
+            target.y*=.18;
+            const double lateral=std::clamp(dot(velocity,right)/5.8,-1.,1.);
+            const double fore=std::clamp(dot(velocity,forward)/5.8,-1.,1.);
+            target=target-right*(.009*lateral)-forward*(.006*fore);
+            target=target+right*(-.037*std::tanh(yawRate*.011/.037))
+                +forward*(.006*std::cos(2*phase)*amplitude);
+        }
+        spring(translation,bounded(target,shiftLimit),18.*responseRate,dt);
         previousPosition=current;previousVelocity=velocity;previousYaw=yaw;previousPitch=pitch;previousTime=time;
     }
     Vec3 rightAxis={std::cos(yaw),0,std::sin(yaw)};
-    Vec3 rotationVectorWorld=bounded(rightAxis*angles.value.x+Vec3{0,angles.value.y,0},maxAngle);
-    Quat rotation=rotationExp(rotationVectorWorld);Vec3 shift=bounded(translation.value,maxShift);
+    Vec3 rotationVectorWorld=bounded(rightAxis*angles.value.x+Vec3{0,angles.value.y,0},angleLimit);
+    Quat rotation=rotationExp(rotationVectorWorld);Vec3 shift=bounded(translation.value,shiftLimit);
     Vec3 pivot=position(saved[pivotNode].base);
+    if(gunMotion) {
+        const Vec3 forward{std::sin(yaw),0,-std::cos(yaw)};
+        const Vec3 up{0,1,0};
+        // The supporting hand carries the mass. The muzzle banks around the
+        // grip while both hands and all attachments retain their relative pose.
+        if(weapon>=0)pivot=position(saved[weapon].base);
+        rotation=rotation*rotationExp(up*(-.8*carry.position)+forward*(1.35*carry.position));
+        shift=shift+rightAxis*carry.position+up*(.86*headBob+.12*carry.dip);
+    }
     // Stage and validate every output before committing any live transform.
     for(unsigned j=0;j<count;++j) {
         if(!below(j,left)&&!below(j,right)&&!below(j,weapon))continue;
@@ -215,7 +263,7 @@ bool configure() noexcept {
         excluded[group]=true;cursor=*end?end+1:end;
     }
     ready=true;
-    report(configured?"First-person assembly sway configured; max 1 degree / 0.5 cm; camera/local poses unchanged, no physics or hook writes":"First-person assembly sway disabled by profile");
+    report(configured?"First-person assembly sway configured; camera/local poses unchanged, no physics or hook writes":"First-person assembly sway disabled by profile");
     return true;
 }
 bool target(void* node) noexcept {
@@ -229,6 +277,7 @@ bool target(void* node) noexcept {
     } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
 void before(void* node) noexcept {
+    if(!ready)return;
     __try {
         auto object=static_cast<Object*>(node);auto root=firstRoot();
         if(!root||!owned(object,root)){count=0;passNode=0;resetMotion();return;}
@@ -240,14 +289,14 @@ void before(void* node) noexcept {
         ++errors;faulted=true;count=0;passNode=0;resetMotion();report("First-person sway disabled after restoration error");
     }
 }
-void after(void* node) noexcept {
+void after(void* node,bool gunMotion,double phase,double amplitude,double headBob) noexcept {
     if(!ready||passNode!=reinterpret_cast<std::uintptr_t>(node))return;
     __try {
         auto root=firstRoot();
         if(!root||reinterpret_cast<std::uintptr_t>(root)!=ownerGeneration||!owned(static_cast<Object*>(node),root)) {
             count=0;passNode=0;resetMotion();reason="first-person graph rebuilt during update";return;
         }
-        apply(static_cast<Object*>(node));heartbeat();
+        apply(static_cast<Object*>(node),gunMotion,phase,amplitude,headBob);if(developmentCapture)heartbeat();
     }
     __except(EXCEPTION_EXECUTE_HANDLER){++errors;faulted=true;resetMotion();report("First-person sway disabled after adapter error");}
 }

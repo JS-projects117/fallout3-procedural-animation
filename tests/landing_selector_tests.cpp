@@ -32,6 +32,14 @@ int main(){
  check(!fpa::native_idle::concurrentLocomotion(concurrentIdle,false,123,2,1),"stationary fullbody idle remains excluded");
  check(!fpa::native_idle::concurrentLocomotion(concurrentIdle,true,124,2,1),"stale idle sequence cannot authorize terrain selection");
  check(!fpa::native_idle::concurrentLocomotion(concurrentIdle,true,123,142,1)&&!fpa::native_idle::concurrentLocomotion(concurrentIdle,true,123,2,0),"action and inactive special sequence remain excluded");
+ for(unsigned group : {3u,4u,5u,6u,7u,8u,9u,10u,15u,16u})
+  check(fpa::native_idle::movingUnderIdle(false,true,group,true,concurrentIdle,123,2,1),"NPC walks, runs and turns keep procedural legs under matching idle");
+ for(unsigned group : {0u,1u,2u,11u,14u,17u,168u,170u})
+  check(!fpa::native_idle::movingUnderIdle(false,true,group,true,concurrentIdle,123,2,1),"unrelated lower groups remain native");
+ check(!fpa::native_idle::movingUnderIdle(true,true,7,true,concurrentIdle,123,2,1)
+    && !fpa::native_idle::movingUnderIdle(false,false,7,true,concurrentIdle,123,2,1)
+    && !fpa::native_idle::movingUnderIdle(false,true,3,false,concurrentIdle,123,2,1)
+    && !fpa::native_idle::movingUnderIdle(false,true,7,true,concurrentIdle,124,2,1),"player, airborne, inactive movement and other idle remain excluded");
  concurrentIdle.pending=5;check(!fpa::native_idle::concurrentLocomotion(concurrentIdle,true,123,2,1),"pending idle transition remains excluded");concurrentIdle.pending=0;
  concurrentIdle.other120=6;check(!fpa::native_idle::concurrentLocomotion(concurrentIdle,true,123,2,1),"unknown idle channel remains excluded");concurrentIdle.other120=0;
  concurrentIdle.state=1;check(!fpa::native_idle::concurrentLocomotion(concurrentIdle,true,123,2,1),"unconfirmed idle lifecycle remains excluded");

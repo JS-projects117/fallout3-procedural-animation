@@ -9,6 +9,7 @@
 #include <cwchar>
 #include <share.h>
 #include "native_idle.hpp"
+#include "development_capture.hpp"
 #include "game_test_control.hpp"
 #include "game_test_menu.hpp"
 #include "game_test_input.hpp"
@@ -17,6 +18,7 @@
 #include "actor_binding.hpp"
 #include "movement_runtime.hpp"
 #include "movement_filter.hpp"
+#include "npc_sprint.hpp"
 #include "air_momentum.hpp"
 #include "classic_motion.hpp"
 #include "landing_gate.hpp"
@@ -54,6 +56,7 @@ std::uintptr_t previousCell{},previousRoot{};
 DWORD updateThread{};
 unsigned long long previousTick{}, reportTick{};
 Telemetry state{};
+#ifndef FPA_DISTRIBUTION
 game_test::Control testControl{};game_test::Runner testDirectionRunner{};
 bool testTickActive{};
 unsigned nativeTestStage{},nativeTestFaultStage{},nativeTestException{};std::uintptr_t nativeTestExceptionAddress{};
@@ -114,6 +117,7 @@ bool loadTestSave(){
  nativeTestStage=10;return loaded;
 }
 
+#endif
 wchar_t logPath[MAX_PATH]{};
 
 template<class T> T read(const void* p,unsigned offset) {
@@ -123,6 +127,7 @@ template<class T> T call(void* p,unsigned offset) {
     return reinterpret_cast<T(__thiscall*)(void*)>((*static_cast<void***>(p))[offset/4])(p);
 }
 void report(const char* message) {
+    if(!developmentCapture&&state.installed&&!faulted)return;
     FILE* f=nullptr;
     if(_wfopen_s(&f,logPath,L"a")||!f)return;
     fprintf(f,"tick=%llu pid=%lu %s\n",GetTickCount64(),GetCurrentProcessId(),message);
@@ -251,6 +256,7 @@ NpcLandingPolicy npcLandingPolicy(void* actor,void* proc,void* anim){
 struct NpcSelectorDiagnostic {std::uintptr_t actor{};unsigned form{},calls{},suppressed{};ULONGLONG last{},touched{};const char* reason{};};
 NpcSelectorDiagnostic npcSelectorDiagnostics[64]{};FILE* npcSelectorOutput{};unsigned npcSelectorFaults{};
 void traceNpcSelector(void* actor,void* anim,void* cc,unsigned nativeState,unsigned result,const NpcLandingPolicy& policy,const LandingOwnerHistory::Entry* entry,const LandingSupport& support,bool queued){
+ if(!developmentCapture)return;
  const auto now=GetTickCount64();const unsigned form=read<unsigned>(actor,0xC);NpcSelectorDiagnostic* selected=nullptr;
  for(auto& item:npcSelectorDiagnostics)if(item.actor==reinterpret_cast<std::uintptr_t>(actor)&&item.form==form){selected=&item;break;}
  if(!selected){selected=&npcSelectorDiagnostics[0];for(auto& item:npcSelectorDiagnostics)if(item.touched<selected->touched)selected=&item;*selected={};selected->actor=reinterpret_cast<std::uintptr_t>(actor);selected->form=form;}
@@ -329,6 +335,65 @@ bool writeBranch(std::uintptr_t address,void* function,unsigned char opcode){
  const std::int32_t offset=std::int32_t(reinterpret_cast<std::uintptr_t>(function)-(address+5));site[0]=opcode;memcpy(site+1,&offset,4);
  FlushInstructionCache(GetCurrentProcess(),site,5);DWORD unused;VirtualProtect(site,5,old,&unused);return true;
 }
+// AI path update produces a fresh displacement before the game's movement and collision pass.
+void __fastcall updateNpcRun(void* mover, void*) {
+    reinterpret_cast<void(__thiscall*)(void*)>(0x7DDEE0)(mover);
+    if (!configured || !requestedEnabled.load(std::memory_order_relaxed)) return;
+    __try {
+        auto actor = read<void*>(mover, 0x28);
+        if (!actor || actor == *reinterpret_cast<void**>(playerAddress) || read<unsigned char>(actor, 4) != 0x3B) return;
+        auto base = read<void*>(actor, 0x1C);
+        if (!base || read<unsigned char>(base, 4) != 0x2A) return;
+        const auto form = read<unsigned>(actor, 0xC);
+        static thread_local npc_sprint::Run runs[256]{};
+        auto& run = runs[(form ^ (form >> 8)) & 255];
+        const auto flags = read<unsigned>(mover, 0x3C);
+        auto proc = read<void*>(actor, 0x60);
+        const auto nativeDelta = read<Point>(mover, 0x10);
+        bool eligible = proc && read<unsigned char>(mover, 0x77) && !read<unsigned>(actor, 0xFC)
+            && !read<unsigned char>(actor, 0x140) && !read<unsigned char>(actor, 0x141)
+            && npc_sprint::forwardRun(flags) && std::isfinite(nativeDelta.z)
+            && std::isfinite(nativeDelta.x) && std::isfinite(nativeDelta.y)
+            && std::hypot(nativeDelta.x, nativeDelta.y) > .001f;
+        if (eligible) {
+            auto controller = call<void*>(proc, 0x288);
+            auto anim = call<void*>(proc, 109 * 4);
+            auto clip = anim ? read<void*>(anim, 0xE4) : nullptr;
+            eligible = controller && !read<unsigned>(controller, 0x270) && read<unsigned>(controller, 0x350) != 1
+                && clip && read<unsigned>(clip, 0x44) && (read<unsigned short>(anim, 0x4E) & 255) == 7
+                && !call<bool>(proc, 0x400);
+            if (eligible) {
+                const auto action = npcLandingPolicy(actor, proc, anim);
+                eligible = action.observe && !action.reason && !action.landingPose;
+            }
+        }
+        const float gain = run.scale(reinterpret_cast<std::uintptr_t>(actor), form, GetTickCount64(), eligible);
+        if (gain > 1.f) {
+            auto delta = reinterpret_cast<Point*>(static_cast<unsigned char*>(mover) + 0x10);
+            delta->x = nativeDelta.x * gain;
+            delta->y = nativeDelta.y * gain;
+#ifndef FPA_DISTRIBUTION
+            if (testControl.enabled && gain >= 1.44f && !run.reported) {
+                run.reported = true;
+                char line[112];
+                sprintf_s(line, "Human NPC sprint actor=%08X native_delta=%.3f scaled_delta=%.3f",
+                    form, std::hypot(nativeDelta.x, nativeDelta.y), std::hypot(delta->x, delta->y));
+                report(line);
+            }
+#endif
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void installNpcSprint() {
+    const unsigned char expected[] = {0xE8, 0x20, 0xCF, 0xFF, 0xFF};
+    constexpr std::uintptr_t site = 0x7E0FBB;
+    if (!memcmp(reinterpret_cast<void*>(site), expected, sizeof(expected))
+        && writeBranch(site, reinterpret_cast<void*>(&updateNpcRun), 0xE8))
+        report("Human NPC sustained forward sprint installed");
+    else report("NPC sprint unavailable: AI movement call differs or could not be installed");
+}
+
 void installLandingGuard(){
  // Verified Fallout 1.7.0.3 caller: lea ecx,[ebp+260]; call919EF0;
  // sub eax,0/1/1; cases0/1/2 handle land/fall, default ->720474.
@@ -593,16 +658,18 @@ bool install() noexcept {
 #ifdef FPA_WEAPON_GAME_TRIAL
     wchar_t motionIni[MAX_PATH]{};wcscpy_s(motionIni,ini);auto motionSlash=wcsrchr(motionIni,L'\\');
     wcscpy_s(motionSlash+1,MAX_PATH-size_t(motionSlash+1-motionIni),L"FalloutMesquidaMotion.ini");
+#ifndef FPA_DISTRIBUTION
     testControl.configure(motionIni);
     if(testControl.enabled){const bool inputReady=game_test::input::install(testInputSample);testDirectionRunner=inputReady?dispatchTestDirection:nullptr;report(inputReady?"Game-only native movement query hook installed":"Game-only movement query unavailable: unsupported code or existing patch");}
     if(testControl.enabled)report(installTestMainLoop()?"Game-only main-menu control hook installed":"Game-only main-menu hook unavailable: existing patch or unsupported code");
+#endif
     configured=GetPrivateProfileIntW(L"Movement",L"Enabled",1,motionIni)!=0;classicEnabled=true;
     auto rate=[&](const wchar_t* key,const wchar_t* fallback,double low,double high){wchar_t value[40]{};GetPrivateProfileStringW(L"Movement",key,fallback,value,40,motionIni);const double result=wcstod(value,nullptr);return std::isfinite(result)?std::clamp(result,low,high):low;};
     classicAcceleration=rate(L"Acceleration",L"10",1.,40.);classicFriction=rate(L"Friction",L"6",1.,20.);classicStopSpeed=rate(L"StopSpeed",L"1.3",.1,5.);
     sprintEnabled=GetPrivateProfileIntW(L"Sprint",L"Enabled",0,motionIni)!=0;
     sprintKey=GetPrivateProfileIntW(L"Sprint",L"KeyVK",VK_LSHIFT,motionIni);if(sprintKey<1||sprintKey>254)sprintEnabled=false;
     wchar_t sprintValue[40]{};GetPrivateProfileStringW(L"Sprint",L"SpeedMetersPerSecond",L"5.8",sprintValue,40,motionIni);const double parsedSprint=wcstod(sprintValue,nullptr);sprintSpeed=std::isfinite(parsedSprint)?std::clamp(parsedSprint,3.,9.):5.8;
-    if(sprintEnabled)report("Temporary sprint enabled: hold configured key while moving forward; no AP cost in trial");
+    if(sprintEnabled)report("Forward sprint enabled");
     jumpEnabled=GetPrivateProfileIntW(L"Jump",L"Enabled",1,motionIni)!=0;
     auto jumpRate=[&](const wchar_t* key,const wchar_t* fallback,double low,double high){wchar_t value[40]{};GetPrivateProfileStringW(L"Jump",key,fallback,value,40,motionIni);wchar_t* end=nullptr;const double result=wcstod(value,&end);return end!=value&&!*end&&std::isfinite(result)?std::clamp(result,low,high):wcstod(fallback,nullptr);};
     jumpHeightMetres=jumpRate(L"HeightMeters",L"0.55",.2,1.2);jumpGravity=jumpRate(L"Gravity",L"9.81",5.,20.);
@@ -637,6 +704,7 @@ bool install() noexcept {
     }
     #ifdef FPA_WEAPON_GAME_TRIAL
     installLandingGuard();
+    if (GetPrivateProfileIntW(L"Sprint", L"NpcEnabled", 1, motionIni)) installNpcSprint();
 #endif
     state.installed=true;state.enabled=configured;state.reason="waiting for player movement";
     char line[192];sprintf_s(line,"Installed player-only movement filter; enabled=%d acceleration=%.1f braking=%.1f m/s^2; native vertical movement preserved; horizontal takeoff momentum retained",configured,acceleration,braking);report(line);
@@ -659,6 +727,7 @@ landingHistoryEpoch.fetch_add(1,std::memory_order_relaxed);
 #endif
 resetRequested.store(true,std::memory_order_relaxed);state.active=false;state.valid=false;}
 void testControlTick() noexcept {
+#ifndef FPA_DISTRIBUTION
  if(!testControl.enabled||testTickActive)return;
  const auto thread=GetCurrentThreadId();if(!updateThread)updateThread=thread;if(thread!=updateThread)return;
  testTickActive=true;
@@ -682,6 +751,7 @@ void testControlTick() noexcept {
 
  }__except(captureTestFault(GetExceptionInformation())){char detail[192];sprintf_s(detail,"Game test fault: stage=%u exception=%08X address=%08X",nativeTestFaultStage,nativeTestException,unsigned(nativeTestExceptionAddress));report(detail);char registers[300];sprintf_s(registers,"Game test exception context: access=%u bad=%08X eax=%08X ecx=%08X edx=%08X esi=%08X edi=%08X ebp=%08X esp=%08X eip=%08X ebx=%08X",unsigned(nativeTestAccess),unsigned(nativeTestBadAddress),nativeTestRegisters[0],nativeTestRegisters[1],nativeTestRegisters[2],nativeTestRegisters[3],nativeTestRegisters[4],nativeTestRegisters[5],nativeTestRegisters[6],nativeTestRegisters[7],nativeTestRegisters[8]);report(registers);if(nativeTestNavmeshCaptured){char meshLine[180];sprintf_s(meshLine,"Game test navmesh: pointer=%08X form=%08X info=%08X count=%u index=%u",nativeTestNavmesh,nativeTestNavmeshForm,nativeTestNavmeshInfo,nativeTestNavmeshCount,nativeTestRegisters[4]);report(meshLine);}for(unsigned i=0;i<nativeTestStackBytes/sizeof(unsigned);i+=4){char stackLine[128];sprintf_s(stackLine,"Game test stack +%02X: %08X %08X %08X %08X",i*4,nativeTestStack[i],nativeTestStack[i+1],nativeTestStack[i+2],nativeTestStack[i+3]);report(stackLine);}testControl.active=false;testDirectionRunner=nullptr;testControl.status="failed";testControl.reason="native_test_fault";testControl.write(GetTickCount64(),nullptr);testControl.enabled=false;}
  testTickActive=false;
+#endif
 }
 Telemetry telemetry() noexcept {return state;}
 }

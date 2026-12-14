@@ -5,7 +5,11 @@
 #include <cstring>
 #include <cmath>
 #include "player_view_runtime.hpp"
+#include "development_capture.hpp"
 #include "classic_motion.hpp"
+#ifdef FPA_WEAPON_GAME_TRIAL
+#include "first_person_runtime.hpp"
+#endif
 #include "camera_pose.hpp"
 #include "rotation_bridge.hpp"
 namespace fpa::player_view {namespace {
@@ -74,6 +78,9 @@ void before(void* node) noexcept {__try {
  // from Camera1st's native parent/local pose would overwrite that placement.
  if(externalCameraOwnsView(GetModuleHandleW(L"FOSE_EnhancedCamera.dll")!=nullptr)){previousCamera=nullptr;reset();return;}
  if(!configured||!enabled||faulted){previousCamera=nullptr;reset();return;}
+ #ifdef FPA_WEAPON_GAME_TRIAL
+ first_person::before(node);
+#endif
  unsigned visited=0;auto c=camera(static_cast<Object*>(node),0,visited);
  if(c&&c==previousCamera){Transform native{};if(nativeWorld(c,native))c->world=native;}
  else reset();previousCamera=nullptr;
@@ -97,8 +104,11 @@ void after(void* node) noexcept {__try {
  // Native local position/rotation/scale remain untouched. A later pass
  // receives a fresh native base, rather than our accumulated correction.
  previousCamera=c;
+#ifdef FPA_WEAPON_GAME_TRIAL
+ first_person::after(node,true,view.phase,view.amplitude,view.bob);
+#endif
  static FILE* trace=nullptr;static double traceTime=-1;
- if(time<traceTime||time-traceTime>.1){
+ if(developmentCapture&&(time<traceTime||time-traceTime>.1)){
   if(!trace){wchar_t path[MAX_PATH]{};if(GetEnvironmentVariableW(L"LOCALAPPDATA",path,MAX_PATH)&&wcslen(path)<MAX_PATH-80){wchar_t suffix[90]{};swprintf_s(suffix,L"\\FalloutProceduralAnimation\\player-view-%lu.csv",GetCurrentProcessId());wcscat_s(path,suffix);_wfopen_s(&trace,path,L"w");if(trace)fputs("time,bob_m,side_m,roll_rad,acceleration_shift_m,grounded,applied_shift_m,applied_roll_rad\n",trace);}}
   if(trace){const auto actual=runtime::rotation(c->world.rotation)*inverse(runtime::rotation(baseWorld.rotation));const double angle=2*std::acos(std::clamp(std::abs(actual.w),0.,1.));fprintf(trace,"%.6f,%.7f,%.7f,%.7f,%.7f,%u,%.7f,%.7f\n",time,view.bob,view.side,view.roll,view.shift,unsigned(grounded),length(position(c->world)-position(baseWorld)),angle);fflush(trace);}traceTime=time;
  }
