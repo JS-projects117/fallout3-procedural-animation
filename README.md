@@ -1,3 +1,11 @@
+# Procedural Movement for Fallout 3 - RC1
+
+[RC1 source, build instructions and checksums](release/source/README.md) | [Installation and removal](release/Install.txt)
+
+The development notes below describe older previews.
+
+---
+
 Current installed baseline: the earlier combined native/procedural build is restored by user preference. See [baseline identity and development constraints](docs/preferred-combined-baseline.md). The experimental builds below are superseded for gameplay testing.
 
 # Current preview: continuous procedural gait (0.8)

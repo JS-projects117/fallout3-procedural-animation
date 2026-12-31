@@ -1,0 +1,7 @@
+﻿cmake_minimum_required(VERSION 3.15)
+project(hold-controller LANGUAGES CXX)
+add_executable(hold-controller review.cpp)
+target_compile_features(hold-controller PRIVATE cxx_std_17)
+target_compile_definitions(hold-controller PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_include_directories(hold-controller PRIVATE ../../vendor/motion-matching)
+target_link_libraries(hold-controller PRIVATE ws2_32)
