@@ -37,3 +37,13 @@ foreach ($name in 'hold','hold-npc') {
 The [original revision](https://github.com/JS-projects117/fallout3-procedural-animation/tree/b5c1d20a68eef18307ea79292a47db01218f8b80) contains the plugin, launchers and [packaging script](../../scripts/package-mesquida.py). This review branch adds the controller sources after the script's release preparation removes trial diagnostics. Each CMake project points to the included [Daniel Holden Motion-Matching headers and MIT license](vendor/motion-matching/LICENSE).
 
 These steps build the programs. Recreating the full ZIP also requires the trained weights, animation banks, grip data and local provenance records used by the original packager. The archive includes attribution in mesquida-runtime/Credits. Rebuilt binaries have not been established to match the original binaries byte for byte.
+
+## Third-party rights and credits
+
+Project and Nexus permission settings apply only to material the author controls. Third-party components retain their original terms. Preserve these notices with redistributed copies.
+
+- Daniel Holden, [Motion-Matching](https://github.com/orangeduck/Motion-Matching), copyright 2021, [MIT](vendor/motion-matching/LICENSE). The two controller projects adapt the simulation and use the C++ headers. The upstream demo dataset is excluded.
+- Pablo Mesquida, locomotion code, copyright 2026, [MIT](credits/MESQUIDA-LICENSE.txt).
+- [HOLD](https://github.com/rai-opensource/hold), RAI Institute and Boston Dynamics (2026), performance by Jonathan Foster, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Adaptation notes](credits/HOLD-NOTICE.txt) and [license](credits/HOLD-LICENSE.txt). The recording manifest is in the runtime ZIP under mesquida-runtime/Credits/provenance.json.
+- DJMaesen (Sketchfab account bumstrum), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Source links and adaptation notes for all seven weapon motion banks](credits/Credits.txt). The source models and their audio are excluded.
+- [CMU Graphics Lab Motion Capture Database](https://mocap.cs.cmu.edu/), funded by NSF EIA-0196217. Chase-run samples adapt clip 09_01 from Bruce Hahne's BVH conversion. See the [conversion notice](../../licenses/LICENSE-CMU.txt).

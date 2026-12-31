@@ -1,0 +1,7 @@
+HOLD motion data: RAI Institute / Boston Dynamics. CC BY 4.0.
+Source: https://github.com/rai-opensource/hold
+License: https://creativecommons.org/licenses/by/4.0/
+Changes: resampled original human recordings, remapped hierarchy/axes, mirrored,
+derived trajectory, velocity and contacts; learned weights trained on these adaptations.
+Controller: Daniel Holden / orangeduck Motion-Matching, MIT; see accompanying license.
+See provenance.json for exact source files and hashes. No LAFAN recordings or weights.

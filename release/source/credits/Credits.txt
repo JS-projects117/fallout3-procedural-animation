@@ -1,0 +1,38 @@
+HOLD locomotion performance by Jonathan Foster. See HOLD-NOTICE.txt and provenance.json.
+
+Chase run samples adapted from CMU 09_01, Bruce Hahne BVH conversion. See LICENSE-CMU.txt.
+
+pistol-motion
+Animations by DJMaesen, CC BY 4.0. Resampled, segmented, scaled and retargeted; aim offsets synthesized.
+https://sketchfab.com/3d-models/a8cdd6c2e936484aaf67e1786c8320d9
+https://creativecommons.org/licenses/by/4.0/
+
+rifle-motion
+Animations by DJMaesen, CC BY 4.0. Resampled, segmented, scaled and retargeted; aim offsets synthesized.
+https://sketchfab.com/3d-models/55e18a2851ba4a23a207015decdbe260
+https://creativecommons.org/licenses/by/4.0/
+
+revolver-speedloader-motion
+Original revolver animation by DJMaesen, CC BY 4.0. Adapted by removing five individual cartridge insertion loops, blending matched poses and retiming to2seconds.
+https://sketchfab.com/3d-models/a34b6d0ddc774744bc3567d6afc0878f
+https://creativecommons.org/licenses/by/4.0/
+
+sniper-motion
+Animations by DJMaesen, CC BY 4.0. Resampled, segmented, scaled and retargeted; aim offsets synthesized.
+https://sketchfab.com/3d-models/eae1ba5b43ae4bc89b0647fb5d8a2d27
+https://creativecommons.org/licenses/by/4.0/
+
+heavy-leftload-motion
+Animations by DJMaesen, CC BY 4.0. Resampled, segmented, scaled and retargeted; aim offsets synthesized. Mirrored and arm sides exchanged for left-hand loading.
+https://sketchfab.com/3d-models/e5dbbb2d2e594ebfac33d82d65a97380
+https://creativecommons.org/licenses/by/4.0/
+
+energy-rifle-motion
+Animations by DJMaesen, CC BY 4.0. Resampled, segmented, scaled and retargeted; aim offsets synthesized. Adapted to energy-cell exchange with authored return and no bolt-racking gesture.
+https://sketchfab.com/3d-models/55e18a2851ba4a23a207015decdbe260
+https://creativecommons.org/licenses/by/4.0/
+
+heavy-motion
+Animations by DJMaesen, CC BY 4.0. Resampled, segmented, scaled and retargeted; aim offsets synthesized.
+https://sketchfab.com/3d-models/e5dbbb2d2e594ebfac33d82d65a97380
+https://creativecommons.org/licenses/by/4.0/
